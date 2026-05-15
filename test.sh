@@ -1,0 +1,131 @@
+#!/bin/bash
+set -euo pipefail
+cmake --build build
+
+DB=$(mktemp -t graphdata-test.XXXXXX.db)
+trap 'rm -f "$DB"' EXIT
+
+
+assert_exit() {
+    local expected=$1
+    shift
+
+    set +e
+    "$@"
+    local actual=$? #captures the error
+    set -e
+    
+    if [ "$actual" -eq "$expected" ]; then
+        echo "PASS: $*"
+    else 
+        echo "FAIL: expected $expected, got $actual: $*"
+    fi
+}
+
+assert_output_contains() {
+    local needle=$1
+    shift
+    local output
+    set +e
+    output=$("$@" 2>&1) #stderr stream redirects into stdout, "$@" just means it preserves each word as a seperate word
+    set -e
+    if [[ "$output" == *"$needle"* ]]; then
+        echo "PASS: contains '$needle' : $*"
+    else 
+        echo  "FAIL: missing '$needle' in output: $*"
+        echo " got: $output"
+    fi
+}
+
+assert_sql_returns() {
+    local expected="$1"
+    local db="$2"
+    local sql="$3"
+    local actual
+    actual=$(sqlite3 "$db" "$sql")
+    if [ "$actual" = "$expected" ]; then 
+        echo "PASS: $sql -> '$expected'"
+    else 
+        echo "FAIL: $sql -> expected '$expected', got '$actual'"
+    fi
+}
+
+#test for main
+assert_exit 1 build/app
+assert_exit 1 build/app --db
+assert_exit 1 build/app --db "$DB" #should be return 1
+assert_output_contains "usage" build/app
+assert_output_contains "usage" build/app --db "$DB" 
+assert_output_contains "unknown subcommand: garbage" build/app --db "$DB" "garbage"
+
+
+#test for cmd_add
+assert_exit 0 build/app --db "$DB" add "title text" "https://example.com"
+#missing required positional 
+assert_exit 1 build/app --db "$DB" add "title only"
+assert_exit 1 build/app --db "$DB" add
+
+
+#test for cmd_list
+assert_exit 1 build/app --db "$DB" list "args"
+assert_exit 0 build/app --db "$DB" list
+
+build/app --db "$DB" add "test title:" "https://test.url" > /dev/null
+assert_output_contains "test title:" build/app --db "$DB" list
+
+## INSERT PATH ---- ARRANGE->ACT->ASSER
+sqlite3 "$DB" << 'SQL'
+DELETE FROM entries;
+DELETE FROM sqlite_sequence WHERE name = 'entries';
+SQL
+
+build/app --db "$DB" add "rust ownership" "http://x" > /dev/null
+assert_sql_returns "1" "$DB" "SELECT rowid FROM entries_fts WHERE entries_fts MATCH 'rust'"
+sqlite3 "$DB" << 'SQL'
+DELETE FROM entries;
+DELETE FROM sqlite_sequence WHERE name = 'entries';
+SQL
+
+
+#DELETE PATH 
+build/app --db "$DB" add "apple juice" "https://a" > /dev/null
+id=$(sqlite3 "$DB" "SELECT MAX(id) FROM entries")
+sqlite3 "$DB" "DELETE FROM entries WHERE rowid = $id"
+assert_sql_returns "" "$DB" "SELECT rowid FROM entries_fts WHERE rowid = $id"
+sqlite3 "$DB" << 'SQL' 
+DELETE FROM entries;
+DELETE FROM sqlite_sequence WHERE name = 'entries';
+SQL
+
+#UPDATE PATH
+build/app --db "$DB" add "alpha" "https://a" > /dev/null
+sqlite3 "$DB" "UPDATE entries SET title = 'beta' WHERE id = 1"
+assert_sql_returns "" "$DB" "SELECT rowid FROM entries_fts WHERE entries_fts MATCH 'alpha'"
+assert_sql_returns "1" "$DB" "SELECT rowid FROM entries_fts WHERE entries_fts MATCH 'beta'"
+sqlite3 "$DB" << 'SQL' 
+DELETE FROM entries;
+DELETE FROM sqlite_sequence WHERE name = 'entries';
+SQL
+
+#Cross Layer consistency
+build/app --db "$DB" add "rust ownership" "https://x" > /dev/null
+build/app --db "$DB" add "haskell monads" "https://y" > /dev/null
+build/app --db "$DB" add "c++ templates" "https://z" > /dev/null
+
+assert_sql_returns "" "$DB" "SELECT e.id FROM entries e LEFT JOIN entries_fts fts ON fts.rowid = e.id WHERE fts.rowid IS NULL"
+
+sqlite3 "$DB" << 'SQL' 
+DELETE FROM entries;
+DELETE FROM sqlite_sequence WHERE name = 'entries';
+SQL
+
+#TEST FOR CMD_SEARCH
+build/app --db "$DB" add "rust ownership docs" "https://r" > /dev/null
+build/app --db "$DB" add "haskell monads" "https://y" > /dev/null
+build/app --db "$DB" add "c++ templates" "https://z" > /dev/null
+assert_output_contains "haskell" build/app --db "$DB" search haskell
+assert_exit 0 build/app --db "$DB" search python
+assert_output_contains 2 build/app --db "$DB" search "haskell monads"
+assert_output_contains 2 build/app --db "$DB" search 'haskell*'
+assert_output_contains 1 build/app --db "$DB" search 'rust*'
+

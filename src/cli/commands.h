@@ -1,0 +1,11 @@
+#pragma once
+#include <span>
+#include "../core/database.h"
+
+
+int cmd_add(std::span<char *> args, SQLite3DB& db);
+int cmd_list(std::span<char *> args, SQLite3DB& db);
+int cmd_search(std::span<char *> args, SQLite3DB& db);
+int cmd_graph(std::span<char *> args, SQLite3DB& db);
+int cmd_import_firefox(std::span<char *> args, SQLite3DB& db);
+int cmd_stats(std::span<char *> args, SQLite3DB& db);
