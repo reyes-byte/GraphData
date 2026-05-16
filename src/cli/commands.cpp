@@ -201,6 +201,4 @@ int cmd_import_firefox(std::span<char *> args, SQLite3DB &db){
 }
 
 int cmd_graph(std::span<char *> args, SQLite3DB& db){ return 0; }
-
-
 int cmd_stats(std::span<char *> args, SQLite3DB& db) { return 0; }

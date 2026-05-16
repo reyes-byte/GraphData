@@ -1,6 +1,11 @@
 #!/bin/bash
 set -euo pipefail
 cmake --build build
+#builds the sqlite3 binary for testing
+rm -f test/fixtures/places-fake-badversion.sqlite
+rm -f test/fixtures/places-fake.sqlite
+sqlite3 test/fixtures/places-fake-badversion.sqlite < test/fixtures/places-fake-badversion.sql
+sqlite3 test/fixtures/places-fake.sqlite < test/fixtures/places-fake.sql
 
 DB=$(mktemp -t graphdata-test.XXXXXX.db)
 trap 'rm -f "$DB"' EXIT
@@ -129,3 +134,20 @@ assert_output_contains 2 build/app --db "$DB" search "haskell monads"
 assert_output_contains 2 build/app --db "$DB" search 'haskell*'
 assert_output_contains 1 build/app --db "$DB" search 'rust*'
 
+sqlite3 "$DB" << 'SQL' 
+DELETE FROM entries;
+DELETE FROM sqlite_sequence WHERE name = 'entries';
+SQL
+
+#TEST FOR import-firefox (good version of sqlite)
+assert_exit 0 build/app --db "$DB" import-firefox test/fixtures/places-fake.sqlite
+assert_sql_returns "2" "$DB" "SELECT count(*) FROM entries" # test for NOT NULL
+
+sqlite3 "$DB" << 'SQL' 
+DELETE FROM entries;
+DELETE FROM sqlite_sequence WHERE name = 'entries';
+SQL
+#TEST FOR cmd_import_fireefox (bad version of sqlite)
+assert_exit 1 build/app --db "$DB" import-firefox test/fixtures/places-fake-badversion.sqlite
+assert_output_contains "Firefox places schema version mismatch seen 99, expected: 85" build/app --db "$DB" import-firefox test/fixtures/places-fake-badversion.sqlite
+assert_sql_returns "0" "$DB" "SELECT count(*) FROM entries"
