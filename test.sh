@@ -151,3 +151,31 @@ SQL
 assert_exit 1 build/app --db "$DB" import-firefox test/fixtures/places-fake-badversion.sqlite
 assert_output_contains "Firefox places schema version mismatch seen 99, expected: 85" build/app --db "$DB" import-firefox test/fixtures/places-fake-badversion.sqlite
 assert_sql_returns "0" "$DB" "SELECT count(*) FROM entries"
+
+sqlite3 "$DB" << 'SQL' 
+DELETE FROM entries;
+DELETE FROM sqlite_sequence WHERE name = 'entries';
+SQL
+
+sqlite3 "$DB" << 'SQL'
+INSERT INTO entries (id, title) VALUES (1, 'cpp + rust article'), (2, 'cpp + algos + python article'), (3,'algos'), (4, 'C programming'), (5, 'Difference between rust and Javascript and C'), (6, 'Haskell');
+INSERT INTO tags VALUES (1, 'cpp'), (2, 'rust'), (3, 'algos'), (4, 'python'), (5, 'C'), (6, 'javascript');
+INSERT INTO entry_tags VALUES (1, 1), (2,1), (1,2), (2,3), (3,3), (2,4), (4,5), (5,2), (5,6), (5,5);
+SQL
+
+#test for entry_tags
+assert_sql_returns "" "$DB" "SELECT n FROM tag_counts WHERE entry_id = 6"
+assert_sql_returns "3" "$DB" "SELECT n FROM tag_counts WHERE entry_id = 5"
+assert_sql_returns "1" "$DB" "SELECT n FROM tag_counts WHERE entry_id = 4"
+assert_sql_returns "1" "$DB" "SELECT n FROM tag_counts WHERE entry_id = 3"
+assert_sql_returns "3" "$DB" "SELECT n FROM tag_counts WHERE entry_id = 2"
+assert_sql_returns "2" "$DB" "SELECT n FROM tag_counts WHERE entry_id = 1"
+
+
+
+#test for edges 
+assert_sql_returns "1|2|2|3|1" "$DB" "SELECT * FROM edges WHERE a_id = 1 AND b_id = 2"
+assert_sql_returns "1|5|2|3|1" "$DB" "SELECT * FROM edges WHERE a_id = 1 AND b_id = 5"
+assert_sql_returns "2|3|3|1|1" "$DB" "SELECT * FROM edges WHERE a_id = 2 AND b_id = 3"
+assert_sql_returns "4|5|1|3|1" "$DB" "SELECT * FROM edges WHERE a_id = 4 AND b_id = 5"
+

@@ -26,6 +26,21 @@ inline constexpr const char* kSchemaSQL = R"(
         tag_id   INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
         PRIMARY KEY (entry_id, tag_id)
     );
+    
+    CREATE VIEW IF NOT EXISTS tag_counts AS 
+        SELECT entry_id, COUNT(*) AS n FROM entry_tags GROUP BY entry_id;
+
+    CREATE VIEW IF NOT EXISTS edges AS 
+        SELECT a.id AS a_id, b.id AS b_id ,ta.n AS a_count, tb.n AS b_count, 
+        COUNT(*) AS intersection FROM entries a
+        JOIN entry_tags ea ON ea.entry_id = a.id
+        JOIN entry_tags eb ON eb.tag_id = ea.tag_id
+        JOIN entries b ON b.id = eb.entry_id 
+        JOIN tag_counts AS ta ON ta.entry_id = a.id
+        JOIN tag_counts AS tb ON tb.entry_id = b.id
+        WHERE a.id < b.id 
+        GROUP BY a.id, b.id, ta.n, tb.n;
+            
 
     --title should be indexed
     --notes should be indexed if NOT NULL
@@ -57,6 +72,7 @@ inline constexpr const char* kSchemaSQL = R"(
         VALUES (new.id, new.title, new.notes);
     END;
 )";
+
 
 
 void init_schema(SQLite3DB& db);
