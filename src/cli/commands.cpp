@@ -1,6 +1,7 @@
 #include "commands.h"
 #include <stdexcept>
 #include <iostream>
+///
 
 constexpr int EXPECTED_PLACES_SCHEMA_VERSION = 85;
 
@@ -197,8 +198,109 @@ int cmd_import_firefox(std::span<char *> args, SQLite3DB &db){
  
     //finalize
     return EXIT_SUCCESS;
+}
 
+int cmd_tag(std::span<char *> args, SQLite3DB& db) { 
+    if (args.size() != 2) {
+        return EXIT_FAILURE;
+    }
+//--------------------------------------
+//----------insert name into tags eg. cpp 
+    int rc;
+    sqlite3_stmt *raw = nullptr;
+    const char *sql = "INSERT OR IGNORE INTO tags (name) VALUES (?)";
+    
+    rc = sqlite3_prepare_v2(db.raw(), sql, -1, &raw, nullptr);
+    check_sqlite(rc, db.raw(), "prepare");
+    //prepare
+    StmtPtr stmt(raw);
+
+    rc = sqlite3_bind_text(stmt.get(), 1, args[1], -1, SQLITE_STATIC);
+    check_sqlite(rc, db.raw(), "bind");
+
+    rc = sqlite3_step(stmt.get());
+    if (rc != SQLITE_DONE) {                    
+        throw std::runtime_error(std::string("step: ") + sqlite3_errmsg(db.raw()));                         }
+//----------------------------------------------------
+//------------get id which is auto increment eg. 1, 2 , 3
+    int tag_id;
+    const char *select_sql = "SELECT id FROM tags WHERE name = ?";
+    sqlite3_stmt *select_raw = nullptr;
+    //prepare sql statement
+    rc = sqlite3_prepare_v2(db.raw(), select_sql, -1, &select_raw, NULL);
+    check_sqlite(rc, db.raw(), "prepare");
+    StmtPtr stmt_select(select_raw);
+
+    //bind
+    rc = sqlite3_bind_text(stmt_select.get(), 1, args[1], -1, SQLITE_STATIC);
+    check_sqlite(rc, db.raw(), "bind");
+
+//insert into entry_tags
+    const char *insert_sql = "INSERT OR IGNORE INTO entry_tags (entry_id, tag_id) VALUES (?, ?)";
+    sqlite3_stmt *insert_raw = nullptr;
+    
+    rc = sqlite3_prepare_v2(db.raw(), insert_sql, -1, &insert_raw, nullptr);
+    check_sqlite(rc, db.raw(), "prepare");
+    //prepare
+    StmtPtr stmt_insert(insert_raw);
+
+
+       
+    //-----------------STEP---------------------
+    //step once and then get tag_id
+    rc = sqlite3_step(stmt_select.get());
+    if (rc != SQLITE_ROW) {
+        throw std::runtime_error(std::string("step: ") + sqlite3_errmsg(db.raw()) + "\n");
+    }
+    tag_id = sqlite3_column_int(stmt_select.get(), 0);
+    
+//-------------------------------------------------
+//insert into entry_tags
+
+    rc = sqlite3_bind_int(stmt_insert.get(), 1, std::stoi(args[0]));
+    check_sqlite(rc, db.raw(), "bind");
+    rc = sqlite3_bind_int(stmt_insert.get(), 2, tag_id);
+    check_sqlite(rc, db.raw(), "bind");
+
+    rc = sqlite3_step(stmt_insert.get());
+    if (rc != SQLITE_DONE) {                    
+        throw std::runtime_error(std::string("step: ") + sqlite3_errmsg(db.raw()));                        
+    }
+
+    return EXIT_SUCCESS;
+}
+
+
+int cmd_edge(std::span<char *> args, SQLite3DB& db) {
+    if (args.size() != 0){
+        return EXIT_FAILURE;
+    }
+    int rc;
+    sqlite3_stmt *raw = nullptr;
+    const char *sql = "SELECT a_id, b_id, a_count, b_count, intersection, CAST(intersection AS REAL) / (a_count + b_count - intersection) AS weight FROM edges ORDER BY weight DESC";
+
+    //prepare sql statement
+    rc = sqlite3_prepare_v2(db.raw(), sql, -1, &raw, NULL);
+    check_sqlite(rc, db.raw(), "prepare");
+    StmtPtr stmt(raw);
+       
+    //-----------------STEP---------------------
+    while ((rc = sqlite3_step(stmt.get())) == SQLITE_ROW) {
+        int a_id = sqlite3_column_int(stmt.get(), 0);
+        int b_id = sqlite3_column_int(stmt.get(), 1);
+        int a_count = sqlite3_column_int(stmt.get(), 2);
+        int b_count = sqlite3_column_int(stmt.get(), 3);
+        int intersection = sqlite3_column_int(stmt.get(), 4);
+        double weight = sqlite3_column_double(stmt.get(), 5); 
+        std::cout << a_id << " | " << b_id << " | " << a_count << " | " << b_count << " | " << intersection << " | "<< weight << "\n";
+    }
+    if (rc != SQLITE_DONE) {
+        throw std::runtime_error(std::string("step: ") + sqlite3_errmsg(db.raw()) + "\n");
+    }
+
+    return EXIT_SUCCESS;
 }
 
 int cmd_graph(std::span<char *> args, SQLite3DB& db){ return 0; }
 int cmd_stats(std::span<char *> args, SQLite3DB& db) { return 0; }
+

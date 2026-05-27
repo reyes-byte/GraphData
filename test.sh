@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin//env bash
 set -euo pipefail
 cmake --build build
 #builds the sqlite3 binary for testing
@@ -165,17 +165,48 @@ SQL
 
 #test for entry_tags
 assert_sql_returns "" "$DB" "SELECT n FROM tag_counts WHERE entry_id = 6"
-assert_sql_returns "3" "$DB" "SELECT n FROM tag_counts WHERE entry_id = 5"
-assert_sql_returns "1" "$DB" "SELECT n FROM tag_counts WHERE entry_id = 4"
+assert_sql_returns "3" "$DB" "SELECT n FROM tag_counts WHERE entry_id = 5" 
+assert_sql_returns "1" "$DB" "SELECT n FROM tag_counts WHERE entry_id = 4" 
 assert_sql_returns "1" "$DB" "SELECT n FROM tag_counts WHERE entry_id = 3"
 assert_sql_returns "3" "$DB" "SELECT n FROM tag_counts WHERE entry_id = 2"
 assert_sql_returns "2" "$DB" "SELECT n FROM tag_counts WHERE entry_id = 1"
 
-
-
 #test for edges 
-assert_sql_returns "1|2|2|3|1" "$DB" "SELECT * FROM edges WHERE a_id = 1 AND b_id = 2"
-assert_sql_returns "1|5|2|3|1" "$DB" "SELECT * FROM edges WHERE a_id = 1 AND b_id = 5"
-assert_sql_returns "2|3|3|1|1" "$DB" "SELECT * FROM edges WHERE a_id = 2 AND b_id = 3"
-assert_sql_returns "4|5|1|3|1" "$DB" "SELECT * FROM edges WHERE a_id = 4 AND b_id = 5"
+assert_output_contains "1 | 2 | 2 | 3 | 1 | 0.25"  build/app --db "$DB" edge
+assert_output_contains "1 | 5 | 2 | 3 | 1 | 0.25" build/app --db "$DB" edge
+assert_output_contains "2 | 3 | 3 | 1 | 1 | 0.333333" build/app --db "$DB" edge
+assert_output_contains "4 | 5 | 1 | 3 | 1 | 0.333333" build/app --db "$DB" edge
+
+#test for cmd_tag
+sqlite3 "$DB" << 'SQL' 
+DELETE FROM entries;
+DELETE FROM tags;
+DELETE FROM entry_tags;
+DELETE FROM sqlite_sequence WHERE name = 'entries';
+DELETE FROM sqlite_sequence WHERE name = 'tags';
+SQL
+
+build/app --db "$DB" add "rust ownership docs" "https://r" > /dev/null
+build/app --db "$DB" add "haskell monads" "https://y" > /dev/null
+build/app --db "$DB" add "c++ rust templates" "https://z" > /dev/null
+
+build/app --db "$DB" tag 1 "rust" > /dev/null
+build/app --db "$DB" tag 2 "haskell" > /dev/null
+build/app --db "$DB" tag 3 "c++"  > /dev/null
+build/app --db "$DB" tag 3 "rust" > /dev/null
+
+assert_sql_returns "c++" "$DB" "SELECT name FROM tags WHERE name = 'c++'"
+assert_sql_returns "1" "$DB" "SELECT COUNT(*) FROM entry_tags WHERE entry_id = 1 AND tag_id = 1"
+assert_sql_returns "1" "$DB" "SELECT n FROM tag_counts WHERE entry_id = 1"
+
+
+assert_sql_returns "haskell" "$DB" "SELECT name FROM tags WHERE name = 'haskell'"
+assert_sql_returns "1" "$DB" "SELECT COUNT(*) FROM entry_tags WHERE entry_id = 2 AND tag_id = 2"
+assert_sql_returns "1" "$DB" "SELECT n FROM tag_counts WHERE entry_id = 2"
+
+assert_sql_returns "rust" "$DB" "SELECT name FROM tags WHERE name = 'rust'"
+assert_sql_returns "1" "$DB" "SELECT COUNT(*) FROM entry_tags WHERE entry_id = 3 AND tag_id = 1"
+assert_sql_returns "1" "$DB" "SELECT COUNT(*) FROM entry_tags WHERE entry_id = 3 AND tag_id = 3"
+assert_sql_returns "2" "$DB" "SELECT n FROM tag_counts WHERE entry_id = 3"
+
 
