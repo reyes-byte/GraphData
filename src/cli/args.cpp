@@ -52,7 +52,9 @@ int dispatch(std::string_view subcommand, std::span<char*> handler_args, SQLite3
         {"search", cmd_search},
         {"import-firefox", cmd_import_firefox},
         {"tag", cmd_tag},
-        {"edge", cmd_edge}
+        {"edge", cmd_edge},
+        {"neighbour", cmd_neighbours},
+        {"graph", cmd_graph}
     };
        
     auto it = d_map.find(std::string(subcommand)); //find subcommand on the map

@@ -32,7 +32,9 @@ inline constexpr const char* kSchemaSQL = R"(
 
     CREATE VIEW IF NOT EXISTS edges AS 
         SELECT a.id AS a_id, b.id AS b_id ,ta.n AS a_count, tb.n AS b_count, 
-        COUNT(*) AS intersection FROM entries a
+        COUNT(*) AS intersection, 
+        CAST(COUNT(*) AS REAL) / (ta.n + tb.n - COUNT(*)) AS weight 
+        FROM entries a
         JOIN entry_tags ea ON ea.entry_id = a.id
         JOIN entry_tags eb ON eb.tag_id = ea.tag_id
         JOIN entries b ON b.id = eb.entry_id 

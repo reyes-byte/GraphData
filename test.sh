@@ -177,6 +177,17 @@ assert_output_contains "1 | 5 | 2 | 3 | 1 | 0.25" build/app --db "$DB" edge
 assert_output_contains "2 | 3 | 3 | 1 | 1 | 0.333333" build/app --db "$DB" edge
 assert_output_contains "4 | 5 | 1 | 3 | 1 | 0.333333" build/app --db "$DB" edge
 
+#test for neighbours
+assert_exit "1" build/app --db "$DB" neighbour
+assert_exit "1" build/app --db "$DB" neighbour 7banana
+assert_output_contains "3 | 0.33333" build/app --db "$DB" neighbour 2 
+assert_output_contains "1 | 0.25" build/app --db "$DB" neighbour 2 
+
+#test for graph
+assert_exit "1" build/app --db "$DB" graph too many args
+assert_exit "0" build/app --db "$DB" graph
+
+
 #test for cmd_tag
 sqlite3 "$DB" << 'SQL' 
 DELETE FROM entries;

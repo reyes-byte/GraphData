@@ -1,6 +1,11 @@
 #include "commands.h"
+#include <fstream>
+#include <cstring>
 #include <stdexcept>
+#include <nlohmann/json.hpp>
 #include <iostream>
+#include <string>
+#include "template.h"
 ///
 
 constexpr int EXPECTED_PLACES_SCHEMA_VERSION = 85;
@@ -277,7 +282,7 @@ int cmd_edge(std::span<char *> args, SQLite3DB& db) {
     }
     int rc;
     sqlite3_stmt *raw = nullptr;
-    const char *sql = "SELECT a_id, b_id, a_count, b_count, intersection, CAST(intersection AS REAL) / (a_count + b_count - intersection) AS weight FROM edges ORDER BY weight DESC";
+    const char *sql = "SELECT a_id, b_id, a_count, b_count, intersection, weight FROM edges ORDER BY weight DESC";
 
     //prepare sql statement
     rc = sqlite3_prepare_v2(db.raw(), sql, -1, &raw, NULL);
@@ -301,6 +306,110 @@ int cmd_edge(std::span<char *> args, SQLite3DB& db) {
     return EXIT_SUCCESS;
 }
 
-int cmd_graph(std::span<char *> args, SQLite3DB& db){ return 0; }
+int cmd_neighbours(std::span<char *> args, SQLite3DB& db){ 
+    if (args.size() != 1) {
+        return EXIT_FAILURE;
+    }
+    //guard against args that are not ints
+    char *end; 
+    long x = strtol(args[0], &end, 10);
+    if (*end != '\0') {
+        return EXIT_FAILURE;
+    }
+    int rc;
+    const char *sql = "SELECT CASE WHEN a_id = ? THEN b_id ELSE a_id END AS neighbour, weight FROM edges WHERE a_id = ? OR b_id = ? ORDER BY weight DESC"; 
+    sqlite3_stmt *raw = nullptr;
+
+    //------PREPARE--------
+    rc = sqlite3_prepare_v2(db.raw(), sql, -1, &raw, NULL);
+    check_sqlite(rc, db.raw(), "prepare");
+    StmtPtr stmt(raw);
+
+    //-------BIND----------
+    rc = sqlite3_bind_int(stmt.get(), 1, x);
+    check_sqlite(rc, db.raw(), "bind");
+    rc = sqlite3_bind_int(stmt.get(), 2, x);
+    check_sqlite(rc, db.raw(), "bind");
+    rc = sqlite3_bind_int(stmt.get(), 3, x);
+    check_sqlite(rc, db.raw(), "bind");
+
+    //-------STEP-----------
+    while ((rc = sqlite3_step(stmt.get())) == SQLITE_ROW) {
+        int neighbour = sqlite3_column_int(stmt.get(), 0);
+        double weight = sqlite3_column_double(stmt.get(), 1);
+        std::cout << neighbour << " | " << weight << '\n';
+    }
+    if (rc != SQLITE_DONE) {
+        throw std::runtime_error(std::string("step: ") + sqlite3_errmsg(db.raw()) + "\n");
+    }
+    return EXIT_SUCCESS;
+}
+
+
+int cmd_graph(std::span<char *> args, SQLite3DB& db){ 
+
+    if (args.size() > 1) return EXIT_FAILURE;
+    const char* path = args.empty() ? "graph.html" : args[0];
+    //SELECTs entries and edges then parse it in my json graph
+    const char *nodes_sql = "SELECT id, title FROM entries;";
+    const char *links_sql = "SELECT a_id, b_id, weight FROM edges;";
+
+    //create the json arrays
+    nlohmann::json j;
+    j["nodes"] = nlohmann::json::array();
+    j["links"] = nlohmann::json::array();
+
+    int rc;
+    sqlite3_stmt *nodes_raw = nullptr;
+    sqlite3_stmt *links_raw = nullptr;
+    rc = sqlite3_prepare_v2(db.raw(), nodes_sql, -1, &nodes_raw, NULL);
+    check_sqlite(rc, db.raw(), "prepare");
+    StmtPtr stmt_nodes(nodes_raw);
+
+    rc = sqlite3_prepare_v2(db.raw(), links_sql, -1, &links_raw, NULL);
+    check_sqlite(rc, db.raw(), "prepare");
+    StmtPtr stmt_links(links_raw);
+
+    while((rc = sqlite3_step(stmt_nodes.get())) == SQLITE_ROW){
+        int id = sqlite3_column_int(stmt_nodes.get(), 0);
+        const char* title = (const char*)sqlite3_column_text(stmt_nodes.get(), 1);
+        j["nodes"].push_back({{"id", id}, {"title", title ? title : ""}});
+    }
+    if (rc != SQLITE_DONE) {
+        throw std::runtime_error(std::string("step: ") + sqlite3_errmsg(db.raw()) + "\n");
+    }
+
+
+    while ((rc = sqlite3_step(stmt_links.get())) == SQLITE_ROW){
+        int a_id = sqlite3_column_int(stmt_links.get(), 0);
+        int b_id = sqlite3_column_int(stmt_links.get(), 1);
+        double weight = sqlite3_column_double(stmt_links.get(), 2);
+        j["links"].push_back({{"source", a_id}, {"target", b_id}, {"weight", weight} });
+    }
+    if (rc != SQLITE_DONE) {
+        throw std::runtime_error(std::string("step: ") + sqlite3_errmsg(db.raw()) + "\n");
+    }
+
+    
+    std::string out = j.dump();
+    size_t pos = 0;
+    while ((pos = out.find('<', pos)) != std::string::npos) {
+        out.replace(pos, 1, "\\u003c");
+        pos += 6; //current indexed pos std::string::find returns an index
+    }
+
+    std::string html = kGraphTemplate;  
+    size_t pos_html = 0;
+    if ((pos_html = html.find("__GRAPH_DATA__")) != std::string::npos) {
+        html.replace(pos_html, strlen("__GRAPH_DATA__"), out);
+    }
+
+    std::ofstream file(path);
+    if (!file) { return EXIT_FAILURE; }
+    file << html;
+
+
+    return EXIT_SUCCESS;
+}
 int cmd_stats(std::span<char *> args, SQLite3DB& db) { return 0; }
 
