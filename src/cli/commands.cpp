@@ -7,6 +7,23 @@
 #include <string>
 #include "template.h"
 #include "d3_embed.h"
+#include <vector>
+
+//for the TUI
+
+#include "ftxui/component/component.hpp"  // for MenuEntry, Renderer, Vertical
+#include "ftxui/component/component_base.hpp"      // for ComponentBase
+#include "ftxui/component/screen_interactive.hpp"  // for ScreenInteractive
+#include "ftxui/dom/elements.hpp"  // for operator|, Element, separator, text, hbox, size, frame, color, vbox, HEIGHT, LESS_THAN, bold, border, inverted
+
+using namespace ftxui;
+
+struct Entry{
+    int id;
+    std::string title;
+}; //used for cmd_tui
+
+//-------------------
 
 constexpr int EXPECTED_PLACES_SCHEMA_VERSION = 85;
 
@@ -418,6 +435,59 @@ int cmd_graph(std::span<char *> args, SQLite3DB& db){
     file << html;
 
 
+    return EXIT_SUCCESS;
+}
+int cmd_tui(std::span<char *> args, SQLite3DB& db){
+    if (!args.empty()) return EXIT_FAILURE;
+    std::vector<Entry> entries{};
+    
+    const char *nodes_sql = "SELECT id, title FROM entries;";
+    int rc;
+    sqlite3_stmt *nodes_raw = nullptr;
+    //prepare
+    rc = sqlite3_prepare_v2(db.raw(), nodes_sql, -1, &nodes_raw, NULL);
+    check_sqlite(rc, db.raw(), "prepare");
+    StmtPtr stmt_nodes(nodes_raw);
+
+    //step
+    while((rc = sqlite3_step(stmt_nodes.get())) == SQLITE_ROW){
+        int id = sqlite3_column_int(stmt_nodes.get(), 0);
+        const char* title = (const char*)sqlite3_column_text(stmt_nodes.get(), 1);
+        Entry e {.id = id, .title = title};
+        entries.push_back(e);
+    }
+    if (rc != SQLITE_DONE) {
+        throw std::runtime_error(std::string("step: ") + sqlite3_errmsg(db.raw()) + "\n");
+    } //finalize
+
+    auto screen = ScreenInteractive::TerminalOutput();
+
+    int selected = 0;
+    std::vector<std::string> labels;
+    for (auto& e: entries) labels.push_back(e.title);
+
+    auto menu = Menu(&labels, &selected);
+
+    auto renderer = Renderer(menu, [&] {
+        return vbox({
+                   hbox(text("Entries = "), text(std::to_string(selected))),
+                   separator(),
+                   menu->Render() | frame | size(HEIGHT, LESS_THAN, 10),
+               }) |
+               border;
+      });
+      auto ui = CatchEvent(renderer, [&](Event e){
+            if (e == Event::Character('q')) {
+                screen.Exit();
+                return true;
+            }
+            return false;
+        });
+        
+      screen.Loop(ui);
+
+      std::cout << "Selected element = " << selected << std::endl;
+    
     return EXIT_SUCCESS;
 }
 int cmd_stats(std::span<char *> args, SQLite3DB& db) { return 0; }

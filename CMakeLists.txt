@@ -78,3 +78,4 @@ FetchContent_MakeAvailable(md4c)
 
 target_link_libraries(app PRIVATE md4c)
 
+

@@ -12,3 +12,4 @@ int cmd_tag(std::span<char *> args, SQLite3DB& db);
 int cmd_edge(std::span<char *> args, SQLite3DB& db);
 int cmd_neighbours(std::span<char *> args, SQLite3DB& db);
 int cmd_stats(std::span<char *> args, SQLite3DB& db);
+int cmd_tui(std::span<char *> args, SQLite3DB& db);

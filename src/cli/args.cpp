@@ -54,7 +54,8 @@ int dispatch(std::string_view subcommand, std::span<char*> handler_args, SQLite3
         {"tag", cmd_tag},
         {"edge", cmd_edge},
         {"neighbour", cmd_neighbours},
-        {"graph", cmd_graph}
+        {"graph", cmd_graph},
+        {"tui", cmd_tui}
     };
        
     auto it = d_map.find(std::string(subcommand)); //find subcommand on the map
