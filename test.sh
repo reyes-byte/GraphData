@@ -1,4 +1,4 @@
-#!/usr/bin//env bash
+#!/usr/bin/env bash
 set -euo pipefail
 cmake --build build
 #builds the sqlite3 binary for testing
@@ -7,8 +7,10 @@ rm -f test/fixtures/places-fake.sqlite
 sqlite3 test/fixtures/places-fake-badversion.sqlite < test/fixtures/places-fake-badversion.sql
 sqlite3 test/fixtures/places-fake.sqlite < test/fixtures/places-fake.sql
 
+FAILS=0
 DB=$(mktemp -t graphdata-test.XXXXXX.db)
-trap 'rm -f "$DB"' EXIT
+OUTFILE=$(mktemp -t graphdata-test.XXXXXX.html)
+trap 'rm -f "$DB" "$OUTFILE"' EXIT
 
 
 assert_exit() {
@@ -24,6 +26,7 @@ assert_exit() {
         echo "PASS: $*"
     else 
         echo "FAIL: expected $expected, got $actual: $*"
+        FAILS=$((FAILS+1))
     fi
 }
 
@@ -39,6 +42,23 @@ assert_output_contains() {
     else 
         echo  "FAIL: missing '$needle' in output: $*"
         echo " got: $output"
+        FAILS=$((FAILS+1))
+    fi
+}
+
+assert_output_not_contains() {
+    local needle=$1
+    shift
+    local output
+    set +e
+    output=$("$@" 2>&1) #stderr stream redirects into stdout, "$@" just means it preserves each word as a seperate word
+    set -e
+    if [[ "$output" != *"$needle"* ]]; then
+        echo  "PASS: missing '$needle' in output: $*"
+    else 
+        echo "FAIL: contains '$needle' : $*"
+        echo " got: $output"
+        FAILS=$((FAILS+1))
     fi
 }
 
@@ -52,6 +72,7 @@ assert_sql_returns() {
         echo "PASS: $sql -> '$expected'"
     else 
         echo "FAIL: $sql -> expected '$expected', got '$actual'"
+        FAILS=$((FAILS+1))
     fi
 }
 
@@ -187,6 +208,11 @@ assert_output_contains "1 | 0.25" build/app --db "$DB" neighbour 2
 assert_exit "1" build/app --db "$DB" graph too many args
 assert_exit "0" build/app --db "$DB" graph
 
+build/app --db "$DB" add "XSSTEST</script>" "http://x"
+build/app --db "$DB" graph "$OUTFILE"
+assert_output_contains "XSSTEST\u003c" cat "$OUTFILE"
+assert_output_not_contains "XSSTEST</script>" cat "$OUTFILE"
+
 
 #test for cmd_tag
 sqlite3 "$DB" << 'SQL' 
@@ -221,3 +247,7 @@ assert_sql_returns "1" "$DB" "SELECT COUNT(*) FROM entry_tags WHERE entry_id = 3
 assert_sql_returns "2" "$DB" "SELECT n FROM tag_counts WHERE entry_id = 3"
 
 
+if [ "$FAILS" -gt 0 ]; then
+    echo $FAILS
+    exit 1
+fi
