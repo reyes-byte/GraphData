@@ -1,11 +1,9 @@
-
-
-
 cmake_minimum_required(VERSION 3.15)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)  # emit compile_commands.json so clangd/Neovim sees per-file flags
 
 project(GraphData VERSION 0.0.1 LANGUAGES CXX)
 #create an executable target named app
@@ -16,7 +14,24 @@ add_executable(app
     src/core/schema.cpp
 )
 
-#locates in disk 
+# Bake minified D3 into the binary so generated graph.html is offline/self-contained.
+# xxd -i turns the .js into a C array (d3_min_js[] + d3_min_js_len); -n names the symbol.
+set(D3_EMBED_HEADER ${CMAKE_CURRENT_BINARY_DIR}/d3_embed.h)
+add_custom_command(
+    OUTPUT ${D3_EMBED_HEADER}
+    COMMAND xxd -i -n d3_min_js
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party/d3.v7.min.js
+            ${D3_EMBED_HEADER}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/third_party/d3.v7.min.js
+    COMMENT "Embedding D3 -> d3_embed.h"
+    VERBATIM
+)
+# Listing the generated header in app's sources forces the rule to run
+# (add_custom_command OUTPUT is lazy); build dir on the include path so the #include resolves.
+target_sources(app PRIVATE ${D3_EMBED_HEADER})
+target_include_directories(app PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+
+#locates in disk
 find_package(SQLite3 REQUIRED)
 target_link_libraries(app PRIVATE SQLite3::SQLite3)
 

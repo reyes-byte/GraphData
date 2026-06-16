@@ -1,7 +1,8 @@
 build/
 *.sqlite
+*.db
 notes/
 test/stuff
 datastructures/
-
-datastructures/
+compile_commands.json
+graph.html

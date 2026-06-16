@@ -6,7 +6,7 @@
 #include <iostream>
 #include <string>
 #include "template.h"
-///
+#include "d3_embed.h"
 
 constexpr int EXPECTED_PLACES_SCHEMA_VERSION = 85;
 
@@ -398,8 +398,17 @@ int cmd_graph(std::span<char *> args, SQLite3DB& db){
         pos += 6; //current indexed pos std::string::find returns an index
     }
 
-    std::string html = kGraphTemplate;  
+    std::string html = kGraphTemplate;
     size_t pos_html = 0;
+
+    // d3_min_js[] is not null-terminated, so build the string from pointer + length.
+    // Inject trusted D3 FIRST, user-controlled graph data LAST: no replace pass ever
+    // scans over attacker-controllable bytes (e.g. a title of "__GRAPH_DATA__").
+    std::string d3(reinterpret_cast<const char*>(d3_min_js), d3_min_js_len);
+    if ((pos_html = html.find("__D3_SOURCE__")) != std::string::npos) {
+        html.replace(pos_html, strlen("__D3_SOURCE__"), d3);
+    }
+
     if ((pos_html = html.find("__GRAPH_DATA__")) != std::string::npos) {
         html.replace(pos_html, strlen("__GRAPH_DATA__"), out);
     }
