@@ -437,8 +437,11 @@ int cmd_graph(std::span<char *> args, SQLite3DB& db){
 
     return EXIT_SUCCESS;
 }
+
 int cmd_tui(std::span<char *> args, SQLite3DB& db){
     if (!args.empty()) return EXIT_FAILURE;
+
+/* ---------------- ENTRIES -------------------- */
     std::vector<Entry> entries{};
     
     const char *nodes_sql = "SELECT id, title FROM entries;";
@@ -460,30 +463,91 @@ int cmd_tui(std::span<char *> args, SQLite3DB& db){
         throw std::runtime_error(std::string("step: ") + sqlite3_errmsg(db.raw()) + "\n");
     } //finalize
 
+    /* -------------------- BACKLINKS -------------------------- */
+
+    //screen
     auto screen = ScreenInteractive::TerminalOutput();
 
-    int selected = 0;
+    int selected = 0; //indices
+    int neighbour_selected = 0;
+
     std::vector<std::string> labels;
+    std::vector<std::string> neighbour_labels;
     for (auto& e: entries) labels.push_back(e.title);
 
-    auto menu = Menu(&labels, &selected);
+    //optiions
+    auto opt = MenuOption();
+    //callback so when i up down the backlinks pane refreshes for the new entry.
+    opt.on_change = [&] {
+        neighbour_labels.clear();
+        if (entries.empty()) return;
+        int id =  entries[selected].id; 
 
-    auto renderer = Renderer(menu, [&] {
-        return vbox({
-                   hbox(text("Entries = "), text(std::to_string(selected))),
-                   separator(),
-                   menu->Render() | frame | size(HEIGHT, LESS_THAN, 10),
-               }) |
-               border;
-      });
-      auto ui = CatchEvent(renderer, [&](Event e){
+
+        int rc;
+        const char *sql = "SELECT e.title, n.weight FROM (SELECT CASE WHEN a_id = ? THEN b_id ELSE a_id END AS neighbour, weight FROM edges WHERE a_id = ? OR b_id = ?) AS n JOIN entries e ON e.id = n.neighbour ORDER BY n.weight DESC;";
+        sqlite3_stmt *raw = nullptr;
+
+        //------PREPARE--------
+        rc = sqlite3_prepare_v2(db.raw(), sql, -1, &raw, NULL);
+        check_sqlite(rc, db.raw(), "prepare");
+        StmtPtr stmt(raw);
+
+        //-------BIND----------
+        rc = sqlite3_bind_int(stmt.get(), 1, id);
+        check_sqlite(rc, db.raw(), "bind");
+        rc = sqlite3_bind_int(stmt.get(), 2, id);
+        check_sqlite(rc, db.raw(), "bind");
+        rc = sqlite3_bind_int(stmt.get(), 3, id);
+        check_sqlite(rc, db.raw(), "bind");
+
+        
+        while ((rc = sqlite3_step(stmt.get())) == SQLITE_ROW) {
+            const char *title = (const char*)sqlite3_column_text(stmt.get(), 0);
+            neighbour_labels.push_back(title ? title : "");
+        }
+
+        neighbour_selected = 0;
+
+    };
+
+    //Components
+    auto menu = Menu(&labels, &selected, opt);
+    auto menu2 = Menu(&neighbour_labels, &neighbour_selected);
+
+
+    auto menu_global = Container::Horizontal(
+        {
+            Renderer(menu, [&] {
+            return vbox({
+                       window(text("Entries = "), text(std::to_string(selected))),
+                       separator(),
+                       entries.empty() ? text("(no entries)") : text(entries[selected].title),
+                       menu->Render() | frame | size(HEIGHT, LESS_THAN, 10),
+                   }) |
+                   flex;
+            }),
+            Renderer(menu2, [&] {
+            return vbox({
+                       window(text("Backlinks = "), text(std::to_string(neighbour_selected))),
+                       separator(),
+                       (neighbour_selected >= 0 && neighbour_selected < (int)neighbour_labels.size())    // detail: bounds guard
+                       ? text(neighbour_labels[neighbour_selected]) : text("(none)"),
+                       menu2->Render() | frame | size(HEIGHT, LESS_THAN, 10),
+                   }) |
+                   flex;
+            })
+        }
+    );
+      auto ui = CatchEvent(menu_global, [&](Event e){
             if (e == Event::Character('q')) {
                 screen.Exit();
                 return true;
             }
             return false;
         });
-        
+
+      opt.on_change();   
       screen.Loop(ui);
 
       std::cout << "Selected element = " << selected << std::endl;
