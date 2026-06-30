@@ -150,11 +150,18 @@ int cmd_import_firefox(std::span<char *> args, SQLite3DB &db){
     }
     user_version = sqlite3_column_int(stmt.get(), 0); 
  
-    //compare schema versions
-    if (user_version != EXPECTED_PLACES_SCHEMA_VERSION) {
-        throw std::runtime_error("Firefox places schema version mismatch seen " +
-                                std::to_string(user_version) + ", expected: " + 
+    //compare schema versions: the columns we read (title, url, last_visit_date,
+    //frecency) have been stable for years, so treat EXPECTED_..._VERSION as a
+    //MINIMUM -- abort only if the snapshot is older, warn (don't break) if newer.
+    if (user_version < EXPECTED_PLACES_SCHEMA_VERSION) {
+        throw std::runtime_error("Firefox places schema too old: seen " +
+                                std::to_string(user_version) + ", need >= " +
                                 std::to_string(EXPECTED_PLACES_SCHEMA_VERSION));
+    }
+    if (user_version > EXPECTED_PLACES_SCHEMA_VERSION) {
+        std::cerr << "warning: Firefox places schema v" << user_version
+                  << " is newer than the tested v" << EXPECTED_PLACES_SCHEMA_VERSION
+                  << "; importing the stable moz_places columns anyway\n";
     }
 }//stmt is finalised here
 
