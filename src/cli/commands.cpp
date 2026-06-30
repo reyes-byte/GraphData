@@ -8,6 +8,9 @@
 #include "template.h"
 #include "d3_embed.h"
 #include <vector>
+#include <random>
+#include <algorithm>
+#include <unordered_set>
 
 //for the TUI
 
@@ -21,6 +24,8 @@ using namespace ftxui;
 struct Entry{
     int id;
     std::string title;
+    double x;
+    double y;
 }; //used for cmd_tui
 
 //-------------------
@@ -445,6 +450,51 @@ int cmd_graph(std::span<char *> args, SQLite3DB& db){
     return EXIT_SUCCESS;
 }
 
+void step(std::vector<Entry>& nodes, 
+          const std::vector<std::pair<int,int>>& edges,
+          double k, double t, double W, double L) {
+    std::vector<double> dx(nodes.size(), 0.0),
+                        dy(nodes.size(), 0.0); //disp accumulators, zeroed
+
+    for (size_t v = 0; v < nodes.size(); ++v) {
+        for (size_t u = 0; u < nodes.size(); ++u){
+            if (u == v) continue;
+            double dx_ = nodes[v].x - nodes[u].x;
+            double dy_ = nodes[v].y - nodes[u].y;
+            double d = std::sqrt(dx_*dx_ + dy_*dy_);
+            if (d == 0) continue;
+            dx[v] += (dx_/d) * (k*k/d); //direction * magnitude
+            dy[v] += (dy_/d) * (k*k/d); 
+        }
+    }
+
+    for (auto& [a, b] : edges) {
+        double dx_ = nodes[a].x - nodes[b].x;
+        double dy_ = nodes[a].y - nodes[b].y;
+        double d = std::sqrt(dx_*dx_ + dy_*dy_);
+        if (d == 0) continue;
+
+        double f = d*d/k;
+        dx[a] -= (dx_/d) * f; dy[a] -= (dy_/d) * f;
+        dx[b] += (dx_/d) * f; dy[b] += (dy_/d) * f;
+    }
+
+    // ---- apply: move each node, capped by temperature, then clamp to frame ----
+    for (size_t v = 0; v < nodes.size(); ++v){
+        double len = std::sqrt(dx[v]*dx[v] + dy[v]*dy[v]); // |disp|
+        if (len == 0) continue;
+
+        double step_len = std::min(len, t);
+
+        nodes[v].x += (dx[v]/len) * step_len; 
+        nodes[v].y += (dy[v]/len) * step_len;
+
+        nodes[v].x = std::clamp(nodes[v].x, 0.0, W - 1); 
+        nodes[v].y = std::clamp(nodes[v].y, 0.0, L - 1);
+    }
+
+}
+
 int cmd_tui(std::span<char *> args, SQLite3DB& db){
     if (!args.empty()) return EXIT_FAILURE;
 
@@ -470,13 +520,58 @@ int cmd_tui(std::span<char *> args, SQLite3DB& db){
         throw std::runtime_error(std::string("step: ") + sqlite3_errmsg(db.raw()) + "\n");
     } //finalize
 
+/* ---------------to give random values to entries ------------------*/
+    std::mt19937 gen(42); // engine: the source of random bits
+    std::uniform_real_distribution<double> rx(0.0, 80.0); // shape: uniform doubles in [0, 80)
+    std::uniform_real_distribution<double> ry(0.0, 40.0); 
+
+    for (auto &e : entries){
+        e.x = rx(gen);
+        e.y = ry(gen);
+    }
+
+    //1. load every edge once, translated to entries[] indices
+    std::unordered_map<int, int> id_to_idx; //db id -> position in entries
+    for (int i = 0; i < (int)entries.size(); ++i)
+        id_to_idx[entries[i].id] = i; 
+
+/* ---------------load the edges as index pairs ------------------- */
+    std::vector<std::pair<int, int>> edges;
+    const char *edges_sql = "SELECT a_id, b_id FROM edges;";
+
+    sqlite3_stmt *edges_raw = nullptr;
+    //prepare
+    rc = sqlite3_prepare_v2(db.raw(), edges_sql, -1, &edges_raw, NULL);
+    check_sqlite(rc, db.raw(), "prepare");
+    StmtPtr stmt_edges(edges_raw);
+
+    //step
+    while((rc = sqlite3_step(stmt_edges.get())) == SQLITE_ROW){
+        int a_id = sqlite3_column_int(stmt_edges.get(), 0);
+        int b_id = sqlite3_column_int(stmt_edges.get(), 1);
+        edges.push_back({id_to_idx[a_id], id_to_idx[b_id]});
+    }
+    if (rc != SQLITE_DONE) {
+        throw std::runtime_error(std::string("step: ") + sqlite3_errmsg(db.raw()) + "\n");
+    } //finalize
+    
+    //2. relax the layout (STATIC fiirst -- no threads yet)
+    const double W = 80.0, L = 40.0;
+    double k = std::sqrt((W*L) / entries.size());
+    double t = W/ 10.0;     //initial temperatue
+    for (int iter = 0; iter < 50; ++iter){
+        step(entries, edges, k, t, W, L);
+        t *= 0.95;
+    }
+
     /* -------------------- BACKLINKS -------------------------- */
 
     //screen
-    auto screen = ScreenInteractive::TerminalOutput();
+    auto screen = ScreenInteractive::Fullscreen();
 
     int selected = 0; //indices
     int neighbour_selected = 0;
+    std::unordered_set<int> neighbour_set; // entries[] indices of the selected node's neighbours
 
     std::vector<std::string> labels;
     std::vector<std::string> neighbour_labels;
@@ -487,12 +582,13 @@ int cmd_tui(std::span<char *> args, SQLite3DB& db){
     //callback so when i up down the backlinks pane refreshes for the new entry.
     opt.on_change = [&] {
         neighbour_labels.clear();
+        neighbour_set.clear();
         if (entries.empty()) return;
-        int id =  entries[selected].id; 
+        int id =  entries[selected].id;
 
 
         int rc;
-        const char *sql = "SELECT e.title, n.weight FROM (SELECT CASE WHEN a_id = ? THEN b_id ELSE a_id END AS neighbour, weight FROM edges WHERE a_id = ? OR b_id = ?) AS n JOIN entries e ON e.id = n.neighbour ORDER BY n.weight DESC;";
+        const char *sql = "SELECT e.id, e.title, n.weight FROM (SELECT CASE WHEN a_id = ? THEN b_id ELSE a_id END AS neighbour, weight FROM edges WHERE a_id = ? OR b_id = ?) AS n JOIN entries e ON e.id = n.neighbour ORDER BY n.weight DESC;";
         sqlite3_stmt *raw = nullptr;
 
         //------PREPARE--------
@@ -510,8 +606,11 @@ int cmd_tui(std::span<char *> args, SQLite3DB& db){
 
         
         while ((rc = sqlite3_step(stmt.get())) == SQLITE_ROW) {
-            const char *title = (const char*)sqlite3_column_text(stmt.get(), 0);
+            int nid = sqlite3_column_int(stmt.get(), 0);
+            const char *title = (const char*)sqlite3_column_text(stmt.get(), 1);
             neighbour_labels.push_back(title ? title : "");
+            auto it = id_to_idx.find(nid);
+            if (it != id_to_idx.end()) neighbour_set.insert(it->second);  // store index, not just title
         }
 
         neighbour_selected = 0;
@@ -526,27 +625,93 @@ int cmd_tui(std::span<char *> args, SQLite3DB& db){
     auto menu_global = Container::Horizontal(
         {
             Renderer(menu, [&] {
+                bool focused = menu ->Focused();
             return vbox({
                        window(text("Entries = "), text(std::to_string(selected))),
                        separator(),
                        entries.empty() ? text("(no entries)") : text(entries[selected].title),
                        menu->Render() | frame | size(HEIGHT, LESS_THAN, 10),
-                   }) |
-                   flex;
+                   }) | borderStyled(focused ? Color::Green : Color::GrayDark) | flex;
             }),
             Renderer(menu2, [&] {
+                bool focused = menu2 ->Focused();
             return vbox({
                        window(text("Backlinks = "), text(std::to_string(neighbour_selected))),
                        separator(),
                        (neighbour_selected >= 0 && neighbour_selected < (int)neighbour_labels.size())    // detail: bounds guard
                        ? text(neighbour_labels[neighbour_selected]) : text("(none)"),
                        menu2->Render() | frame | size(HEIGHT, LESS_THAN, 10),
-                   }) |
-                   flex;
+                   }) | borderStyled(focused ? Color::Green : Color::GrayDark) | flex;
             })
         }
     );
-      auto ui = CatchEvent(menu_global, [&](Event e){
+    
+    // keep canvas labels short so long titles don't run off the pane
+    auto clip_label = [](const std::string& s) -> std::string {
+        return s.size() > 16 ? s.substr(0, 15) + "~" : s;
+    };
+
+    auto graph_pane = Renderer([&] {
+        // canvas(w,h,fn) hands the lambda a FRESH canvas sized to the allocated
+        // box at render time -> no smear, and it grows/shrinks with the terminal.
+        // The (40,20) is only a minimum; flex lets it fill the pane.
+        auto draw = [&](Canvas& c) {
+            const int cw = c.width();
+            const int ch = c.height();
+            const int pad = 6;                     // px breathing room from the border
+
+            // fit the static layout into the live canvas bounds
+            double minx = 1e18, maxx = -1e18, miny = 1e18, maxy = -1e18;
+            for (auto& e : entries) {
+                minx = std::min(minx, e.x); maxx = std::max(maxx, e.x);
+                miny = std::min(miny, e.y); maxy = std::max(maxy, e.y);
+            }
+            double spanx = std::max(maxx - minx, 1e-9);
+            double spany = std::max(maxy - miny, 1e-9);
+            auto MX = [&](double x){ return pad + (int)((x - minx) / spanx * (cw - 2 * pad)); };
+            auto MY = [&](double y){ return pad + (int)((y - miny) / spany * (ch - 2 * pad)); };
+
+            // Draw back-to-front (z-order): a node/edge sharing a braille cell
+            // overwrites the cell's colour, so highlights MUST come last or the
+            // ~1700 dim nodes bury them at scale.
+
+            // edges: dim first, then the selection's edges on top
+            for (auto& [a, b] : edges)
+                if (a != selected && b != selected)
+                    c.DrawPointLine(MX(entries[a].x), MY(entries[a].y),
+                                    MX(entries[b].x), MY(entries[b].y), Color::GrayDark);
+            for (auto& [a, b] : edges)
+                if (a == selected || b == selected)
+                    c.DrawPointLine(MX(entries[a].x), MY(entries[a].y),
+                                    MX(entries[b].x), MY(entries[b].y), Color::Yellow);
+
+            // nodes: dim layer, then neighbours, then the selected node last
+            for (int i = 0; i < (int)entries.size(); ++i) {
+                if (i == selected || neighbour_set.count(i)) continue;
+                c.DrawPoint(MX(entries[i].x), MY(entries[i].y), true, Color::GrayDark);
+            }
+            for (int i : neighbour_set) {
+                if (i == selected) continue;
+                int px = MX(entries[i].x), py = MY(entries[i].y);
+                c.DrawPoint(px, py, true, Color::GreenLight);
+                c.DrawText(px + 6, py, clip_label(entries[i].title), Color::Green);
+            }
+            if (selected >= 0 && selected < (int)entries.size()) {
+                int px = MX(entries[selected].x), py = MY(entries[selected].y);
+                c.DrawPointCircleFilled(px, py, 2, Color::Yellow);
+                c.DrawText(px + 6, py, clip_label(entries[selected].title), Color::Yellow);
+            }
+        };
+
+        return window(text(" graph "), canvas(40, 20, draw)) | flex;
+    });
+
+    auto root = Container::Vertical({
+        menu_global, 
+        graph_pane
+    });
+
+      auto ui = CatchEvent(root, [&](Event e){
             if (e == Event::Character('q')) {
                 screen.Exit();
                 return true;
