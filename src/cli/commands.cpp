@@ -515,18 +515,41 @@ int cmd_graph(std::span<char *> args, SQLite3DB& db){
 void step(std::vector<Entry>& nodes, 
           const std::vector<std::pair<int,int>>& edges,
           double k, double t, double W, double L) {
-    std::vector<double> dx(nodes.size(), 0.0),
-                        dy(nodes.size(), 0.0); //disp accumulators, zeroed
+    const size_t n = nodes.size();
+    std::vector<double> dx(n, 0.0),
+                        dy(n, 0.0); //disp accumulators, zeroed
 
-    for (size_t v = 0; v < nodes.size(); ++v) {
-        for (size_t u = 0; u < nodes.size(); ++u){
-            if (u == v) continue;
-            double dx_ = nodes[v].x - nodes[u].x;
-            double dy_ = nodes[v].y - nodes[u].y;
-            double d = std::sqrt(dx_*dx_ + dy_*dy_);
-            if (d == 0) continue;
-            dx[v] += (dx_/d) * (k*k/d); //direction * magnitude
-            dy[v] += (dy_/d) * (k*k/d); 
+    // Repulsion, grid variant (F-R 1991 section 4): k^2/d falls off fast
+    // enough that pairs further apart than 2k barely move each other, so
+    // bucket nodes into 2k-sized cells and only look at the 3x3 cell
+    // neighbourhood. All-pairs was O(n^2) = ~6s per layout at 2299 nodes;
+    // this is ~O(n) while the layout stays near-uniform (the clamp box
+    // guarantees it can't collapse into one cell for long).
+    const double cell = 2.0 * k;
+    const double cutoff2 = cell * cell;
+    const int ncx = std::max(1, (int)(W / cell) + 1);
+    const int ncy = std::max(1, (int)(L / cell) + 1);
+    std::vector<std::vector<int>> grid(ncx * ncy);
+    auto cell_x = [&](double x){ return std::clamp((int)(x / cell), 0, ncx - 1); };
+    auto cell_y = [&](double y){ return std::clamp((int)(y / cell), 0, ncy - 1); };
+    for (size_t v = 0; v < n; ++v)
+        grid[cell_y(nodes[v].y) * ncx + cell_x(nodes[v].x)].push_back((int)v);
+
+    for (size_t v = 0; v < n; ++v) {
+        const int cx = cell_x(nodes[v].x), cy = cell_y(nodes[v].y);
+        for (int gy = std::max(0, cy - 1); gy <= std::min(ncy - 1, cy + 1); ++gy) {
+            for (int gx = std::max(0, cx - 1); gx <= std::min(ncx - 1, cx + 1); ++gx) {
+                for (int u : grid[gy * ncx + gx]) {
+                    if ((size_t)u == v) continue;
+                    double dx_ = nodes[v].x - nodes[u].x;
+                    double dy_ = nodes[v].y - nodes[u].y;
+                    double d2 = dx_*dx_ + dy_*dy_;
+                    if (d2 == 0 || d2 > cutoff2) continue;
+                    double d = std::sqrt(d2);
+                    dx[v] += (dx_/d) * (k*k/d); //direction * magnitude
+                    dy[v] += (dy_/d) * (k*k/d);
+                }
+            }
         }
     }
 
@@ -582,20 +605,26 @@ int cmd_tui(std::span<char *> args, SQLite3DB& db){
         throw std::runtime_error(std::string("step: ") + sqlite3_errmsg(db.raw()) + "\n");
     } //finalize
 
-/* ---------- circle initialisation (nodesoup-style) ------------------- */
-    // Seed every node evenly on a ring around the centre instead of uniform
-    // random. Deterministic, and far less prone to the tangled local minima
-    // random seeding falls into -- the layout untwists faster and cleaner.
-    const double W = 80.0, L = 40.0;
+/* ---------- layout space + phyllotaxis seeding ------------------- */
+    // The physics space grows with the node count (~16 units^2 per node,
+    // 2:1 aspect) so k = sqrt(W*L/n) stays ~4 at any scale. A fixed 80x40
+    // field gave 2k nodes ~1 unit of spacing each and the layout piled up
+    // into a blob; the canvas fit-transform absorbs whatever size this is.
+    const double L = std::max(40.0, std::sqrt((double)std::max<size_t>(1, entries.size()) * 16.0 / 2.0));
+    const double W = 2.0 * L;
     {
-        constexpr double kTwoPi = 6.283185307179586;
+        // Sunflower/phyllotaxis disc: deterministic like a ring, but covers
+        // the area uniformly, so a dense graph doesn't start life as one
+        // overcrowded circle it has to untangle.
+        constexpr double kGoldenAngle = 2.399963229728653;
         const double cx = W / 2.0, cy = L / 2.0;
-        const double R  = std::min(W, L) / 2.0 * 0.9;   // ring radius, just inside the frame
+        const double R  = std::min(W, L) / 2.0 * 0.9;   // disc radius, just inside the frame
         const double n  = std::max<double>(1.0, (double)entries.size());
         for (size_t i = 0; i < entries.size(); ++i) {
-            double theta = kTwoPi * (double)i / n;
-            entries[i].x = cx + R * std::cos(theta);
-            entries[i].y = cy + R * std::sin(theta);
+            double r     = R * std::sqrt(((double)i + 0.5) / n);
+            double theta = (double)i * kGoldenAngle;
+            entries[i].x = cx + r * std::cos(theta);
+            entries[i].y = cy + r * std::sin(theta);
         }
     }
 
@@ -606,7 +635,8 @@ int cmd_tui(std::span<char *> args, SQLite3DB& db){
 
 /* ---------------load the edges as index pairs ------------------- */
     std::vector<std::pair<int, int>> edges;
-    const char *edges_sql = "SELECT a_id, b_id FROM edges;";
+    std::vector<std::vector<std::pair<int, double>>> adj(entries.size()); // idx -> (neighbour idx, weight)
+    const char *edges_sql = "SELECT a_id, b_id, weight FROM edges;";
 
     sqlite3_stmt *edges_raw = nullptr;
     //prepare
@@ -618,11 +648,20 @@ int cmd_tui(std::span<char *> args, SQLite3DB& db){
     while((rc = sqlite3_step(stmt_edges.get())) == SQLITE_ROW){
         int a_id = sqlite3_column_int(stmt_edges.get(), 0);
         int b_id = sqlite3_column_int(stmt_edges.get(), 1);
-        edges.push_back({id_to_idx[a_id], id_to_idx[b_id]});
+        double w = sqlite3_column_double(stmt_edges.get(), 2);
+        int a = id_to_idx[a_id], b = id_to_idx[b_id];
+        edges.push_back({a, b});
+        adj[a].push_back({b, w});
+        adj[b].push_back({a, w});
     }
     if (rc != SQLITE_DONE) {
         throw std::runtime_error(std::string("step: ") + sqlite3_errmsg(db.raw()) + "\n");
     } //finalize
+
+    // heaviest tie first, so the backlinks pane lists the closest entries on top
+    for (auto& nb : adj)
+        std::sort(nb.begin(), nb.end(),
+                  [](const auto& p, const auto& q){ return p.second > q.second; });
     
     //2. relax the layout (STATIC fiirst -- no threads yet)
     double k = std::sqrt((W*L) / entries.size());
@@ -653,37 +692,13 @@ int cmd_tui(std::span<char *> args, SQLite3DB& db){
         neighbour_labels.clear();
         neighbour_set.clear();
         if (entries.empty()) return;
-        int id =  entries[selected].id;
-
-
-        int rc;
-        const char *sql = "SELECT e.id, e.title, n.weight FROM (SELECT CASE WHEN a_id = ? THEN b_id ELSE a_id END AS neighbour, weight FROM edges WHERE a_id = ? OR b_id = ?) AS n JOIN entries e ON e.id = n.neighbour ORDER BY n.weight DESC;";
-        sqlite3_stmt *raw = nullptr;
-
-        //------PREPARE--------
-        rc = sqlite3_prepare_v2(db.raw(), sql, -1, &raw, NULL);
-        check_sqlite(rc, db.raw(), "prepare");
-        StmtPtr stmt(raw);
-
-        //-------BIND----------
-        rc = sqlite3_bind_int(stmt.get(), 1, id);
-        check_sqlite(rc, db.raw(), "bind");
-        rc = sqlite3_bind_int(stmt.get(), 2, id);
-        check_sqlite(rc, db.raw(), "bind");
-        rc = sqlite3_bind_int(stmt.get(), 3, id);
-        check_sqlite(rc, db.raw(), "bind");
-
-        
-        while ((rc = sqlite3_step(stmt.get())) == SQLITE_ROW) {
-            int nid = sqlite3_column_int(stmt.get(), 0);
-            const char *title = (const char*)sqlite3_column_text(stmt.get(), 1);
-            neighbour_labels.push_back(title ? title : "");
-            auto it = id_to_idx.find(nid);
-            if (it != id_to_idx.end()) neighbour_set.insert(it->second);  // store index, not just title
+        // the adjacency list was loaded once for the graph pane; reuse it
+        // instead of re-running the edges-view self-join on every keystroke
+        for (const auto& [idx, w] : adj[selected]) {
+            neighbour_labels.push_back(entries[idx].title);
+            neighbour_set.insert(idx);
         }
-
         neighbour_selected = 0;
-
     };
 
     //Components
