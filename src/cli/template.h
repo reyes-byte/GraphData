@@ -8,36 +8,45 @@ inline constexpr const char *kGraphTemplate = R"HTML(
 <meta charset="utf-8">
 <title>GraphData</title>
 <style>
-    :root {
-        --bg:    #1a1a1a;
-        --node:  #8b7fd4;
-        --link:  #4a4a4a;
-        --label: #c2c2c2;
-    }
-    html, body { margin: 0; height: 100%; background: var(--bg); overflow: hidden; }
-    svg { display: block; width: 100vw; height: 100vh; cursor: grab; }
-    svg:active { cursor: grabbing; }
-    line   { stroke: var(--link); stroke-opacity: 0.6; }
-    circle { fill: var(--node); stroke: var(--bg); stroke-width: 1.5px; cursor: pointer; }
-    text   { fill: var(--label); font: 11px system-ui, sans-serif; text-anchor: middle;
-             user-select: none; pointer-events: none; }
+    html, body { margin: 0; height: 100%; background: #1a1a1a; overflow: hidden; }
+    canvas { display: block; cursor: grab; }
+    canvas:active { cursor: grabbing; }
 </style>
 </head>
 <body>
-<svg></svg>
+<canvas id="graph"></canvas>
 <script>__D3_SOURCE__</script>
 <script>
 "use strict";
 
 const graph = __GRAPH_DATA__;
 
-let width  = window.innerWidth;
-let height = window.innerHeight;
+const COL_BG    = "#1a1a1a";
+const COL_NODE  = "#8b7fd4";
+const COL_LINK  = "#4a4a4a";
+const COL_HOT   = "#cfc4ff";   // hovered node + its edges/neighbours
+const COL_LABEL = "#c2c2c2";
 
-const svg = d3.select("svg").attr("width", width).attr("height", height);
+// ---- canvas + hi-dpi sizing --------------------------------------------
+// SVG made one DOM node per circle/line (~9k) and the force tick mutated every
+// one of them each frame -> the browser re-lays-out constantly. Canvas is a
+// single bitmap: we just clear and repaint, so 2k+ nodes stay smooth.
+const canvas = document.getElementById("graph");
+const ctx    = canvas.getContext("2d");
+let width, height, dpr;
 
-// Precompute degree (link count) + adjacency while source/target are still
-// plain ids -- forceLink() rewrites them into node object references below.
+function resize() {
+    width  = window.innerWidth;
+    height = window.innerHeight;
+    dpr    = window.devicePixelRatio || 1;
+    canvas.width  = Math.floor(width  * dpr);   // backing store in device px
+    canvas.height = Math.floor(height * dpr);
+    canvas.style.width  = width  + "px";        // CSS size in layout px
+    canvas.style.height = height + "px";
+}
+resize();
+
+// ---- degree + adjacency (while source/target are still plain ids) -------
 const degree = {};
 const neighbours = new Map();
 for (const n of graph.nodes) { degree[n.id] = 0; neighbours.set(n.id, new Set([n.id])); }
@@ -46,90 +55,139 @@ for (const l of graph.links) {
     neighbours.get(l.source).add(l.target);
     neighbours.get(l.target).add(l.source);
 }
-// Radius grows with degree, sqrt so hubs don't balloon.
 const radius = d => 5 + 2.2 * Math.sqrt(degree[d.id] || 0);
 
-// One <g> that the zoom transform rides on -- pan/zoom the whole scene at once.
-const scene = svg.append("g");
-
-// The force layout: link springs, node repulsion, gravity to centre, no overlap.
+// ---- force layout (unchanged: forceLink rewrites source/target to objects) --
 const simulation = d3.forceSimulation(graph.nodes)
     .force("link",    d3.forceLink(graph.links).id(d => d.id).distance(70).strength(0.6))
     .force("charge",  d3.forceManyBody().strength(-180))
     .force("center",  d3.forceCenter(width / 2, height / 2))
-    .force("collide", d3.forceCollide().radius(d => radius(d) + 6));
+    .force("collide", d3.forceCollide().radius(d => radius(d) + 6))
+    .on("tick", draw);
 
-const link = scene.append("g")
-    .selectAll("line")
-    .data(graph.links)
-    .join("line")
-        .attr("stroke-width", d => Math.sqrt(d.weight || 1));
+let transform = d3.zoomIdentity;   // current pan/zoom
+let hovered   = null;              // node under the cursor, or null
 
-const node = scene.append("g")
-    .selectAll("circle")
-    .data(graph.nodes)
-    .join("circle")
-        .attr("r", radius)
-    .call(drag(simulation));
-
-const label = scene.append("g")
-    .selectAll("text")
-    .data(graph.nodes)
-    .join("text")
-        .text(d => d.title)
-        .attr("dy", d => radius(d) + 13);
-
-// Pan + zoom on the svg; node drag (below) stops propagation so it won't pan.
-svg.call(d3.zoom()
-    .scaleExtent([0.15, 8])
-    .on("zoom", (event) => {
-        scene.attr("transform", event.transform);
-        label.style("display", event.transform.k < 0.5 ? "none" : null); // hide when far out
-    }));
-
-// Hover spotlight: highlight a node + its neighbours, fade everything else.
-node.on("mouseover", (event, d) => {
-        const adj = neighbours.get(d.id);
-        node.style("opacity",  o => adj.has(o.id) ? 1 : 0.12);
-        label.style("opacity", o => adj.has(o.id) ? 1 : 0.08);
-        link.style("stroke-opacity",
-                   l => (l.source.id === d.id || l.target.id === d.id) ? 0.95 : 0.04);
-    })
-    .on("mouseout", () => {                 // null -> fall back to the stylesheet
-        node.style("opacity", null);
-        label.style("opacity", null);
-        link.style("stroke-opacity", null);
-    });
-
-// Each tick: copy the simulation's computed x/y onto the SVG elements.
-simulation.on("tick", () => {
-    link.attr("x1", d => d.source.x).attr("y1", d => d.source.y)
-        .attr("x2", d => d.target.x).attr("y2", d => d.target.y);
-    node.attr("cx", d => d.x).attr("cy", d => d.y);
-    label.attr("x", d => d.x).attr("y", d => d.y);
-});
-
-// Drag: pin the node under the cursor, release it on drop.
-function drag(sim) {
-    return d3.drag()
-        .on("start", (event, d) => {
-            if (!event.active) sim.alphaTarget(0.3).restart();
-            d.fx = d.x; d.fy = d.y;
-        })
-        .on("drag",  (event, d) => { d.fx = event.x; d.fy = event.y; })
-        .on("end",   (event, d) => {
-            if (!event.active) sim.alphaTarget(0);
-            d.fx = null; d.fy = null;
-        });
+// ---- interaction --------------------------------------------------------
+// helper: pointer (canvas CSS px) -> graph coords
+function toGraph(clientX, clientY) {
+    const r = canvas.getBoundingClientRect();
+    return transform.invert([clientX - r.left, clientY - r.top]);
 }
 
-// Keep the canvas filling the window.
+d3.select(canvas)
+  // drag a node: only fires when the gesture actually grabs one (subject != null)
+  .call(d3.drag()
+      .subject((event) => {
+          const [gx, gy] = transform.invert([event.x, event.y]);
+          return simulation.find(gx, gy, 40 / transform.k);   // null if empty space
+      })
+      .on("start", (event) => {
+          if (!event.subject) return;
+          if (!event.active) simulation.alphaTarget(0.3).restart();
+          event.subject.fx = event.subject.x;
+          event.subject.fy = event.subject.y;
+      })
+      .on("drag", (event) => {
+          if (!event.subject) return;
+          const [gx, gy] = transform.invert([event.x, event.y]);
+          event.subject.fx = gx; event.subject.fy = gy;
+      })
+      .on("end", (event) => {
+          if (!event.subject) return;
+          if (!event.active) simulation.alphaTarget(0);
+          event.subject.fx = null; event.subject.fy = null;
+      }))
+  // pan/zoom: reject a mousedown that lands on a node so drag wins instead
+  .call(d3.zoom()
+      .scaleExtent([0.05, 8])
+      .filter((event) => {
+          if (event.type === "mousedown") {
+              const [gx, gy] = toGraph(event.clientX, event.clientY);
+              return !simulation.find(gx, gy, 30 / transform.k);
+          }
+          return true;   // wheel / dblclick always allowed
+      })
+      .on("zoom", (event) => { transform = event.transform; draw(); }));
+
+canvas.addEventListener("mousemove", (event) => {
+    const [gx, gy] = toGraph(event.clientX, event.clientY);
+    const found = simulation.find(gx, gy, 30 / transform.k) || null;
+    if (found !== hovered) { hovered = found; draw(); }   // redraw only on change
+});
+
 window.addEventListener("resize", () => {
-    width = window.innerWidth; height = window.innerHeight;
-    svg.attr("width", width).attr("height", height);
+    resize();
     simulation.force("center", d3.forceCenter(width / 2, height / 2));
     simulation.alpha(0.3).restart();
 });
+
+// ---- render -------------------------------------------------------------
+function draw() {
+    // clear in device space, then set up dpr + pan/zoom so we draw in graph coords
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.translate(transform.x, transform.y);
+    ctx.scale(transform.k, transform.k);
+
+    const adj = hovered ? neighbours.get(hovered.id) : null;
+
+    // links: dim layer (one batched path), then hot layer if hovering
+    ctx.lineWidth   = 1 / transform.k;          // ~1px on screen at any zoom
+    ctx.strokeStyle = COL_LINK;
+    ctx.globalAlpha = hovered ? 0.05 : 0.5;
+    ctx.beginPath();
+    for (const l of graph.links) {
+        if (hovered && (l.source.id === hovered.id || l.target.id === hovered.id)) continue;
+        ctx.moveTo(l.source.x, l.source.y);
+        ctx.lineTo(l.target.x, l.target.y);
+    }
+    ctx.stroke();
+
+    if (hovered) {
+        ctx.lineWidth   = 1.6 / transform.k;
+        ctx.strokeStyle = COL_HOT;
+        ctx.globalAlpha = 0.9;
+        ctx.beginPath();
+        for (const l of graph.links) {
+            if (l.source.id === hovered.id || l.target.id === hovered.id) {
+                ctx.moveTo(l.source.x, l.source.y);
+                ctx.lineTo(l.target.x, l.target.y);
+            }
+        }
+        ctx.stroke();
+    }
+
+    // nodes (one arc fill each -- cheap on canvas)
+    for (const n of graph.nodes) {
+        const focus = !hovered || adj.has(n.id);
+        ctx.globalAlpha = focus ? 1 : 0.12;
+        ctx.fillStyle   = (hovered && n.id === hovered.id) ? COL_HOT : COL_NODE;
+        ctx.beginPath();
+        ctx.arc(n.x, n.y, radius(n), 0, 2 * Math.PI);
+        ctx.fill();
+    }
+
+    // labels: only when zoomed in, only on-screen nodes (keeps fillText bounded)
+    if (transform.k >= 0.6) {
+        ctx.globalAlpha = 1;
+        ctx.fillStyle   = COL_LABEL;
+        ctx.font        = "11px system-ui, sans-serif";
+        ctx.textAlign   = "center";
+        ctx.textBaseline = "top";
+        for (const n of graph.nodes) {
+            if (hovered && !adj.has(n.id)) continue;
+            const sx = transform.applyX(n.x), sy = transform.applyY(n.y);
+            if (sx < -40 || sx > width + 40 || sy < -20 || sy > height + 20) continue;
+            ctx.fillText(n.title || "", n.x, n.y + radius(n) + 2);
+        }
+    }
+
+    ctx.globalAlpha = 1;
+}
+
+draw();
 </script>
 </body>
 </html>
