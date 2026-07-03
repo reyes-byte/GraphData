@@ -9,8 +9,11 @@
 #include "d3_embed.h"
 #include <vector>
 #include <cmath>
+#include <cctype>
 #include <algorithm>
+#include <filesystem>
 #include <unordered_set>
+#include <unistd.h>
 
 //for the TUI
 
@@ -38,6 +41,21 @@ inline void check_sqlite(int rc, sqlite3* db, const char *op) {
     }
 }
 
+// "https://user@www.Example.com:8080/path" -> "example.com"; "" if no host
+static std::string url_domain(std::string_view url) {
+    auto scheme = url.find("://");
+    if (scheme == std::string_view::npos) return {};
+    std::string_view host = url.substr(scheme + 3);
+    if (auto slash = host.find('/'); slash != std::string_view::npos) host = host.substr(0, slash);
+    if (auto at = host.rfind('@'); at != std::string_view::npos) host = host.substr(at + 1);
+    if (auto colon = host.find(':'); colon != std::string_view::npos) host = host.substr(0, colon);
+    std::string out(host);
+    std::transform(out.begin(), out.end(), out.begin(),
+                   [](unsigned char c){ return std::tolower(c); });
+    if (out.starts_with("www.")) out.erase(0, 4); //after lowercasing, so WWW. is caught too
+    return out;
+}
+
 
 int cmd_add(std::span<char *> args, SQLite3DB& db) { 
     
@@ -46,7 +64,7 @@ int cmd_add(std::span<char *> args, SQLite3DB& db) {
     }
     int rc;
     sqlite3_stmt *raw = nullptr;
-    const char *sql = "INSERT INTO entries (title, url) VALUES (?, ?)";
+    const char *sql = "INSERT INTO entries (title, url, domain) VALUES (?, ?, ?)";
 
     //prepare sql statement
     rc = sqlite3_prepare_v2(db.raw(), sql, -1, &raw, NULL);
@@ -55,8 +73,15 @@ int cmd_add(std::span<char *> args, SQLite3DB& db) {
     //--------------BIND------------------------------
     rc = sqlite3_bind_text(stmt.get(), 1, args[0] ,-1, SQLITE_STATIC); //title
     check_sqlite(rc, db.raw(), "bind");
-    
+
     rc = sqlite3_bind_text(stmt.get(), 2, args[1] ,-1, SQLITE_STATIC); //url
+    check_sqlite(rc, db.raw(), "bind");
+
+    std::string domain = url_domain(args[1]); //derived here so autotag's domain pass sees manual adds too
+    if (domain.empty())
+        rc = sqlite3_bind_null(stmt.get(), 3);
+    else
+        rc = sqlite3_bind_text(stmt.get(), 3, domain.c_str(), -1, SQLITE_STATIC);
     check_sqlite(rc, db.raw(), "bind");
     //-----------------STEP---------------------
     rc = sqlite3_step(stmt.get());
@@ -129,14 +154,79 @@ int cmd_search(std::span<char *> args, SQLite3DB& db){
  
 }
 
-int cmd_import_firefox(std::span<char *> args, SQLite3DB &db){ 
-    if (args.size() != 1) {
+// newest places.sqlite across every profile dir Firefox uses on Linux
+// (classic ~/.mozilla and the XDG layout)
+static std::filesystem::path find_places_sqlite() {
+    namespace fs = std::filesystem;
+    std::vector<fs::path> roots;
+    if (const char* home = std::getenv("HOME")) {
+        roots.push_back(fs::path(home) / ".mozilla/firefox");
+        if (const char* xdg = std::getenv("XDG_CONFIG_HOME"))
+            roots.push_back(fs::path(xdg) / "mozilla/firefox");
+        else
+            roots.push_back(fs::path(home) / ".config/mozilla/firefox");
+    }
+    fs::path best;
+    fs::file_time_type best_time{};
+    for (const auto& root : roots) {
+        std::error_code ec;
+        for (fs::directory_iterator it(root, ec), end; it != end && !ec; it.increment(ec)) {
+            fs::path candidate = it->path() / "places.sqlite";
+            std::error_code ec2;
+            auto t = fs::last_write_time(candidate, ec2);
+            if (ec2) continue;
+            if (best.empty() || t > best_time) { best = candidate; best_time = t; }
+        }
+    }
+    if (best.empty())
+        throw std::runtime_error(
+            "no Firefox profile found under ~/.mozilla/firefox or "
+            "~/.config/mozilla/firefox -- pass the path to places.sqlite explicitly");
+    return best;
+}
+
+struct TempDir { // owns a scratch dir for the profile snapshot
+    std::filesystem::path path;
+    ~TempDir() {
+        if (!path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    }
+};
+
+int cmd_import_firefox(std::span<char *> args, SQLite3DB &db){
+    if (args.size() > 1) {
         return EXIT_FAILURE;
     }
-    
-    //database connection(Open SNAPSHOT with SQLITE_OPEN_READONLY)
+    namespace fs = std::filesystem;
+
+    TempDir tmp;
+    fs::path places;
+    bool snapshot = args.empty();
+    if (snapshot) {
+        // Firefox holds places.sqlite WAL-locked while running (even
+        // sqlite3 .backup fails), but copying the db together with its
+        // -wal and -shm gives a snapshot a fresh connection can replay.
+        fs::path live = find_places_sqlite();
+        tmp.path = fs::temp_directory_path() / ("graphdata-places-" + std::to_string(::getpid()));
+        fs::create_directories(tmp.path);
+        for (const char* suffix : {"", "-wal", "-shm"}) {
+            fs::path src = live;
+            src += suffix;
+            if (fs::exists(src)) fs::copy_file(src, tmp.path / src.filename());
+        }
+        places = tmp.path / live.filename();
+        std::cerr << "importing from " << live << "\n";
+    } else {
+        places = args[0];
+    }
+
+    // Our private snapshot opens read-write so SQLite may replay the copied
+    // WAL; a user-supplied path is opened read-only and never touched.
     int rc;
-    SQLite3DB uv_db(args[0], SQLITE_OPEN_READONLY); 
+    SQLite3DB uv_db(places.string(),
+                    snapshot ? (SQLITE_OPEN_READWRITE) : SQLITE_OPEN_READONLY);
     int user_version = -1;
    
 //----GET PRAGMA user_version ROW ---------------
@@ -178,10 +268,13 @@ int cmd_import_firefox(std::span<char *> args, SQLite3DB &db){
     check_sqlite(rc, uv_db.raw(), "prepare");
     StmtPtr select_stmt(select_raw);
 
-    //INSERT
+    //INSERT -- the WHERE NOT EXISTS on url makes re-imports a no-op per row,
+    //so pulling fresh history into an existing db only adds what's new
     sqlite3_stmt *insert_raw = nullptr;
-    const char* insert_sql = "INSERT INTO entries (title, url, created_at) "
-                             "VALUES (?, ?, datetime(?/1000000, 'unixepoch', 'localtime'))";
+    const char* insert_sql =
+        "INSERT INTO entries (title, url, domain, created_at, is_auto) "
+        "SELECT ?1, ?2, ?3, datetime(?4/1000000, 'unixepoch', 'localtime'), 1 "
+        "WHERE NOT EXISTS (SELECT 1 FROM entries WHERE url = ?2)";
     rc = sqlite3_prepare_v2(db.raw(), insert_sql, -1, &insert_raw, NULL);
     check_sqlite(rc, db.raw(), "prepare");
     StmtPtr insert_stmt(insert_raw);
@@ -194,18 +287,24 @@ int cmd_import_firefox(std::span<char *> args, SQLite3DB &db){
 //SELECT AND BIND
     //step (wrap it in a try catch lopop to ensure Atomic Fast Universal property)
     try {
-    int number_of_rows = 0;
+    int inserted = 0, skipped = 0;
         while ((rc = sqlite3_step(select_stmt.get())) == SQLITE_ROW) {
             const char * title = (const char*)sqlite3_column_text(select_stmt.get(), 0);
             const char* url = (const char*)sqlite3_column_text(select_stmt.get(), 1);
             int64_t last_visit_date = sqlite3_column_int64(select_stmt.get(), 2);
+            std::string domain = url_domain(url ? url : "");
 
             //bind text to main database
             rc = sqlite3_bind_text(insert_stmt.get(), 1, (title ? title: ""), -1, SQLITE_TRANSIENT);
             check_sqlite(rc, db.raw(), "bind");
             rc = sqlite3_bind_text(insert_stmt.get(), 2, url, -1, SQLITE_TRANSIENT);
             check_sqlite(rc, db.raw(), "bind");
-            rc = sqlite3_bind_int64(insert_stmt.get(), 3, last_visit_date);
+            if (domain.empty())
+                rc = sqlite3_bind_null(insert_stmt.get(), 3);
+            else
+                rc = sqlite3_bind_text(insert_stmt.get(), 3, domain.c_str(), -1, SQLITE_TRANSIENT);
+            check_sqlite(rc, db.raw(), "bind");
+            rc = sqlite3_bind_int64(insert_stmt.get(), 4, last_visit_date);
             check_sqlite(rc, db.raw(), "bind");
 
             //step if successful
@@ -213,7 +312,8 @@ int cmd_import_firefox(std::span<char *> args, SQLite3DB &db){
             if (rc != SQLITE_DONE) {
                 throw std::runtime_error(std::string("step ") + sqlite3_errmsg(db.raw()));
             }
-            ++number_of_rows;
+            // WHERE NOT EXISTS means "no row inserted" is the dedupe firing
+            if (sqlite3_changes(db.raw()) > 0) ++inserted; else ++skipped;
             rc = sqlite3_reset(insert_stmt.get());//rewinds VM so we can step again
         }
         if (rc != SQLITE_DONE) {
@@ -222,8 +322,8 @@ int cmd_import_firefox(std::span<char *> args, SQLite3DB &db){
 
         rc = sqlite3_exec(db.raw(), "COMMIT", nullptr, nullptr, nullptr);
         check_sqlite(rc, db.raw(), "exec");
-        //prints number of rows
-        std::cout << number_of_rows << " rows inserted into database" << '\n';
+        std::cout << inserted << " entries imported (" << skipped
+                  << " already present)\n";
 
     } catch(std::exception& e) {
         sqlite3_exec(db.raw(), "ROLLBACK", nullptr, nullptr, nullptr);
@@ -270,20 +370,89 @@ SELECT eid, tid FROM capped WHERE rn <= 8;
 DROP TABLE kw_vocab;
 )SQL";
 
+// Domain edges: entries from the same site share a 'domain:' tag. Only
+// domains with >= 2 entries produce a tag (a singleton has no edge), and
+// each domain is capped to its 8 newest entries -- a 300-page site would
+// otherwise become a 300-clique of ~45k meaningless edges.
+static const char* kDomainTagSQL = R"SQL(
+INSERT OR IGNORE INTO tags(name)
+SELECT 'domain:' || domain FROM entries
+WHERE domain IS NOT NULL AND domain != ''
+GROUP BY domain HAVING COUNT(*) >= 2;
+
+WITH capped AS (
+    SELECT e.id AS eid, t.id AS tid,
+           ROW_NUMBER() OVER (PARTITION BY t.id ORDER BY e.id DESC) AS rn
+    FROM entries e JOIN tags t ON t.name = 'domain:' || e.domain
+)
+INSERT OR IGNORE INTO entry_tags(entry_id, tag_id)
+SELECT eid, tid FROM capped WHERE rn <= 8;
+)SQL";
+
+// entries.domain backfill for rows that predate domain-aware import/add
+static void backfill_domains(SQLite3DB& db) {
+    int rc;
+    sqlite3_stmt* sel_raw = nullptr;
+    rc = sqlite3_prepare_v2(db.raw(),
+        "SELECT id, url FROM entries WHERE domain IS NULL AND url IS NOT NULL",
+        -1, &sel_raw, NULL);
+    check_sqlite(rc, db.raw(), "prepare");
+    StmtPtr sel(sel_raw);
+
+    sqlite3_stmt* upd_raw = nullptr;
+    rc = sqlite3_prepare_v2(db.raw(),
+        "UPDATE entries SET domain = ? WHERE id = ?", -1, &upd_raw, NULL);
+    check_sqlite(rc, db.raw(), "prepare");
+    StmtPtr upd(upd_raw);
+
+    rc = sqlite3_exec(db.raw(), "BEGIN TRANSACTION", nullptr, nullptr, nullptr);
+    check_sqlite(rc, db.raw(), "exec");
+    try {
+        while ((rc = sqlite3_step(sel.get())) == SQLITE_ROW) {
+            int id = sqlite3_column_int(sel.get(), 0);
+            const char* url = (const char*)sqlite3_column_text(sel.get(), 1);
+            std::string domain = url_domain(url ? url : "");
+            if (domain.empty()) continue;
+
+            rc = sqlite3_bind_text(upd.get(), 1, domain.c_str(), -1, SQLITE_TRANSIENT);
+            check_sqlite(rc, db.raw(), "bind");
+            rc = sqlite3_bind_int(upd.get(), 2, id);
+            check_sqlite(rc, db.raw(), "bind");
+            rc = sqlite3_step(upd.get());
+            if (rc != SQLITE_DONE) {
+                throw std::runtime_error(std::string("step ") + sqlite3_errmsg(db.raw()));
+            }
+            sqlite3_reset(upd.get());
+        }
+        if (rc != SQLITE_DONE) {
+            throw std::runtime_error(std::string("step ") + sqlite3_errmsg(db.raw()));
+        }
+        rc = sqlite3_exec(db.raw(), "COMMIT", nullptr, nullptr, nullptr);
+        check_sqlite(rc, db.raw(), "exec");
+    } catch (std::exception&) {
+        sqlite3_exec(db.raw(), "ROLLBACK", nullptr, nullptr, nullptr);
+        throw;
+    }
+}
+
 int cmd_autotag(std::span<char *> args, SQLite3DB& db) {
     if (!args.empty()) return EXIT_FAILURE;
 
-    char* errmsg = nullptr;
-    int rc = sqlite3_exec(db.raw(), kKeywordTagSQL, nullptr, nullptr, &errmsg);
-    if (rc != SQLITE_OK) {
-        std::string msg = errmsg ? errmsg : "keyword tagging failed";
-        sqlite3_free(errmsg);
-        throw std::runtime_error("autotag: " + msg);
+    backfill_domains(db);
+
+    for (const char* sql : {kKeywordTagSQL, kDomainTagSQL}) {
+        char* errmsg = nullptr;
+        int rc = sqlite3_exec(db.raw(), sql, nullptr, nullptr, &errmsg);
+        if (rc != SQLITE_OK) {
+            std::string msg = errmsg ? errmsg : "autotag failed";
+            sqlite3_free(errmsg);
+            throw std::runtime_error("autotag: " + msg);
+        }
     }
 
     // report what we built (additive: INSERT OR IGNORE, so re-running is a no-op)
     sqlite3_stmt* raw = nullptr;
-    rc = sqlite3_prepare_v2(db.raw(),
+    int rc = sqlite3_prepare_v2(db.raw(),
         "SELECT (SELECT COUNT(*) FROM tags), (SELECT COUNT(*) FROM entry_tags), "
         "(SELECT COUNT(*) FROM edges)", -1, &raw, NULL);
     check_sqlite(rc, db.raw(), "prepare");

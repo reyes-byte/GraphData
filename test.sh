@@ -166,6 +166,11 @@ SQL
 assert_exit 0 build/app --db "$DB" import-firefox test/fixtures/places-fake.sqlite
 assert_sql_returns "2" "$DB" "SELECT count(*) FROM entries" # test for NOT NULL
 
+#re-import is idempotent: same file again adds nothing
+assert_output_contains "0 entries imported (2 already present)" build/app --db "$DB" import-firefox test/fixtures/places-fake.sqlite
+assert_sql_returns "2" "$DB" "SELECT count(*) FROM entries"
+assert_sql_returns "2" "$DB" "SELECT count(*) FROM entries WHERE is_auto = 1"
+
 sqlite3 "$DB" << 'SQL' 
 DELETE FROM entries;
 DELETE FROM sqlite_sequence WHERE name = 'entries';
@@ -178,7 +183,9 @@ assert_sql_returns "0" "$DB" "SELECT count(*) FROM entries"
 #TEST FOR cmd_import_firefox (schema NEWER than tested -> warn on stderr but import)
 assert_exit 0 build/app --db "$DB" import-firefox test/fixtures/places-fake-newer.sqlite
 assert_output_contains "newer than the tested" build/app --db "$DB" import-firefox test/fixtures/places-fake-newer.sqlite
-assert_sql_returns "4" "$DB" "SELECT count(*) FROM entries"
+assert_sql_returns "2" "$DB" "SELECT count(*) FROM entries"
+#domain extracted at import time
+assert_sql_returns "newer1.example" "$DB" "SELECT domain FROM entries WHERE url = 'https://newer1.example'"
 
 sqlite3 "$DB" << 'SQL'
 DELETE FROM entries;
@@ -226,8 +233,35 @@ assert_output_contains "XSSTEST\u003c" cat "$OUTFILE"
 assert_output_not_contains "XSSTEST</script>" cat "$OUTFILE"
 
 
+#test for cmd_autotag (keyword tags + domain tags)
+sqlite3 "$DB" << 'SQL'
+DELETE FROM entries;
+DELETE FROM tags;
+DELETE FROM entry_tags;
+DELETE FROM sqlite_sequence WHERE name = 'entries';
+DELETE FROM sqlite_sequence WHERE name = 'tags';
+SQL
+
+build/app --db "$DB" add "rust ownership guide" "https://WWW.Blog.Example/a" > /dev/null
+build/app --db "$DB" add "ownership in cpp" "https://blog.example/b" > /dev/null
+build/app --db "$DB" add "haskell monads" "https://other.example/c" > /dev/null
+assert_exit 1 build/app --db "$DB" autotag junk-arg
+assert_exit 0 build/app --db "$DB" autotag
+#keyword tag: 'ownership' appears in 2 titles (df=2, len>=4)
+assert_sql_returns "ownership" "$DB" "SELECT name FROM tags WHERE name = 'ownership'"
+#domain tag: www. stripped + lowercased, so both blog.example entries share it
+assert_sql_returns "2" "$DB" "SELECT COUNT(*) FROM entry_tags et JOIN tags t ON t.id = et.tag_id WHERE t.name = 'domain:blog.example'"
+#singleton domain produces no tag
+assert_sql_returns "" "$DB" "SELECT name FROM tags WHERE name = 'domain:other.example'"
+#the shared tags materialise as an edge between entries 1 and 2
+assert_output_contains "1 | 2" build/app --db "$DB" edge
+#idempotent: second run changes nothing
+tags_before=$(sqlite3 "$DB" "SELECT COUNT(*) FROM entry_tags")
+assert_exit 0 build/app --db "$DB" autotag
+assert_sql_returns "$tags_before" "$DB" "SELECT COUNT(*) FROM entry_tags"
+
 #test for cmd_tag
-sqlite3 "$DB" << 'SQL' 
+sqlite3 "$DB" << 'SQL'
 DELETE FROM entries;
 DELETE FROM tags;
 DELETE FROM entry_tags;
