@@ -8,7 +8,7 @@
 #include "template.h"
 #include "d3_embed.h"
 #include <vector>
-#include <random>
+#include <cmath>
 #include <algorithm>
 #include <unordered_set>
 
@@ -296,7 +296,7 @@ int cmd_autotag(std::span<char *> args, SQLite3DB& db) {
     return EXIT_SUCCESS;
 }
 
-int cmd_tag(std::span<char *> args, SQLite3DB& db) { 
+int cmd_tag(std::span<char *> args, SQLite3DB& db) {
     if (args.size() != 2) {
         return EXIT_FAILURE;
     }
@@ -582,14 +582,21 @@ int cmd_tui(std::span<char *> args, SQLite3DB& db){
         throw std::runtime_error(std::string("step: ") + sqlite3_errmsg(db.raw()) + "\n");
     } //finalize
 
-/* ---------------to give random values to entries ------------------*/
-    std::mt19937 gen(42); // engine: the source of random bits
-    std::uniform_real_distribution<double> rx(0.0, 80.0); // shape: uniform doubles in [0, 80)
-    std::uniform_real_distribution<double> ry(0.0, 40.0); 
-
-    for (auto &e : entries){
-        e.x = rx(gen);
-        e.y = ry(gen);
+/* ---------- circle initialisation (nodesoup-style) ------------------- */
+    // Seed every node evenly on a ring around the centre instead of uniform
+    // random. Deterministic, and far less prone to the tangled local minima
+    // random seeding falls into -- the layout untwists faster and cleaner.
+    const double W = 80.0, L = 40.0;
+    {
+        constexpr double kTwoPi = 6.283185307179586;
+        const double cx = W / 2.0, cy = L / 2.0;
+        const double R  = std::min(W, L) / 2.0 * 0.9;   // ring radius, just inside the frame
+        const double n  = std::max<double>(1.0, (double)entries.size());
+        for (size_t i = 0; i < entries.size(); ++i) {
+            double theta = kTwoPi * (double)i / n;
+            entries[i].x = cx + R * std::cos(theta);
+            entries[i].y = cy + R * std::sin(theta);
+        }
     }
 
     //1. load every edge once, translated to entries[] indices
@@ -618,7 +625,6 @@ int cmd_tui(std::span<char *> args, SQLite3DB& db){
     } //finalize
     
     //2. relax the layout (STATIC fiirst -- no threads yet)
-    const double W = 80.0, L = 40.0;
     double k = std::sqrt((W*L) / entries.size());
     double t = W/ 10.0;     //initial temperatue
     for (int iter = 0; iter < 50; ++iter){
@@ -634,6 +640,7 @@ int cmd_tui(std::span<char *> args, SQLite3DB& db){
     int selected = 0; //indices
     int neighbour_selected = 0;
     std::unordered_set<int> neighbour_set; // entries[] indices of the selected node's neighbours
+    double zoom = 1.0; // graph viewport: 1.0 = fit-all overview, +/- magnifies about the selected node
 
     std::vector<std::string> labels;
     std::vector<std::string> neighbour_labels;
@@ -722,7 +729,7 @@ int cmd_tui(std::span<char *> args, SQLite3DB& db){
             const int ch = c.height();
             const int pad = 6;                     // px breathing room from the border
 
-            // fit the static layout into the live canvas bounds
+            // fit the static layout into the live canvas bounds (this is the zoom==1 view)
             double minx = 1e18, maxx = -1e18, miny = 1e18, maxy = -1e18;
             for (auto& e : entries) {
                 minx = std::min(minx, e.x); maxx = std::max(maxx, e.x);
@@ -730,42 +737,61 @@ int cmd_tui(std::span<char *> args, SQLite3DB& db){
             }
             double spanx = std::max(maxx - minx, 1e-9);
             double spany = std::max(maxy - miny, 1e-9);
-            auto MX = [&](double x){ return pad + (int)((x - minx) / spanx * (cw - 2 * pad)); };
-            auto MY = [&](double y){ return pad + (int)((y - miny) / spany * (ch - 2 * pad)); };
+            auto fitX = [&](double x){ return pad + (x - minx) / spanx * (cw - 2 * pad); };
+            auto fitY = [&](double y){ return pad + (y - miny) / spany * (ch - 2 * pad); };
+
+            // Zoom = viewport transform: magnify by `zoom` ABOUT the selected node's
+            // fit position, so the selected node stays put while its neighbourhood
+            // spreads out (zoom==1 -> identity == fit-all). Moving the selection
+            // (j/k) re-anchors the view -- that is how you "pan".
+            bool have_sel = selected >= 0 && selected < (int)entries.size();
+            double ax = have_sel ? fitX(entries[selected].x) : cw / 2.0;
+            double ay = have_sel ? fitY(entries[selected].y) : ch / 2.0;
+            auto MX = [&](double x){ return (int)(ax + (fitX(x) - ax) * zoom); };
+            auto MY = [&](double y){ return (int)(ay + (fitY(y) - ay) * zoom); };
+
+            // cheap viewport cull: at high zoom most nodes/edges fly far off the
+            // canvas; skipping them keeps Bresenham from rasterising huge lines.
+            auto on = [&](int px, int py){ return px >= -4 && px < cw + 4 && py >= -4 && py < ch + 4; };
+            auto draw_edge = [&](int a, int b, const Color& col){
+                int x1 = MX(entries[a].x), y1 = MY(entries[a].y);
+                int x2 = MX(entries[b].x), y2 = MY(entries[b].y);
+                if ((x1 < 0 && x2 < 0) || (x1 >= cw && x2 >= cw) ||
+                    (y1 < 0 && y2 < 0) || (y1 >= ch && y2 >= ch)) return;   // both off the same side
+                c.DrawPointLine(x1, y1, x2, y2, col);
+            };
 
             // Draw back-to-front (z-order): a node/edge sharing a braille cell
-            // overwrites the cell's colour, so highlights MUST come last or the
-            // ~1700 dim nodes bury them at scale.
-
-            // edges: dim first, then the selection's edges on top
+            // overwrites the cell's colour, so highlights MUST come last.
             for (auto& [a, b] : edges)
-                if (a != selected && b != selected)
-                    c.DrawPointLine(MX(entries[a].x), MY(entries[a].y),
-                                    MX(entries[b].x), MY(entries[b].y), Color::GrayDark);
+                if (a != selected && b != selected) draw_edge(a, b, Color::GrayDark);
             for (auto& [a, b] : edges)
-                if (a == selected || b == selected)
-                    c.DrawPointLine(MX(entries[a].x), MY(entries[a].y),
-                                    MX(entries[b].x), MY(entries[b].y), Color::Yellow);
+                if (a == selected || b == selected) draw_edge(a, b, Color::Yellow);
 
-            // nodes: dim layer, then neighbours, then the selected node last
             for (int i = 0; i < (int)entries.size(); ++i) {
                 if (i == selected || neighbour_set.count(i)) continue;
-                c.DrawPoint(MX(entries[i].x), MY(entries[i].y), true, Color::GrayDark);
+                int px = MX(entries[i].x), py = MY(entries[i].y);
+                if (on(px, py)) c.DrawPoint(px, py, true, Color::GrayDark);
             }
             for (int i : neighbour_set) {
                 if (i == selected) continue;
                 int px = MX(entries[i].x), py = MY(entries[i].y);
+                if (!on(px, py)) continue;
                 c.DrawPoint(px, py, true, Color::GreenLight);
                 c.DrawText(px + 6, py, clip_label(entries[i].title), Color::Green);
             }
-            if (selected >= 0 && selected < (int)entries.size()) {
+            if (have_sel) {
                 int px = MX(entries[selected].x), py = MY(entries[selected].y);
                 c.DrawPointCircleFilled(px, py, 2, Color::Yellow);
                 c.DrawText(px + 6, py, clip_label(entries[selected].title), Color::Yellow);
             }
         };
 
-        return window(text(" graph "), canvas(40, 20, draw)) | flex;
+        // zoom readout to one decimal (avoids pulling in <cstdio>)
+        int z10 = (int)(zoom * 10 + 0.5);
+        std::string zlabel = std::to_string(z10 / 10) + "." + std::to_string(z10 % 10);
+        return window(text(" graph  [ +/- zoom  0 reset ]  " + zlabel + "x "),
+                      canvas(40, 20, draw)) | flex;
     });
 
     auto root = Container::Vertical({
@@ -776,6 +802,19 @@ int cmd_tui(std::span<char *> args, SQLite3DB& db){
       auto ui = CatchEvent(root, [&](Event e){
             if (e == Event::Character('q')) {
                 screen.Exit();
+                return true;
+            }
+            // zoom keys (consume so they don't reach the menu); j/k stay with the menu
+            if (e == Event::Character('+') || e == Event::Character('=')) {
+                zoom = std::min(zoom * 1.3, 60.0);
+                return true;
+            }
+            if (e == Event::Character('-') || e == Event::Character('_')) {
+                zoom = std::max(zoom / 1.3, 1.0);   // 1.0 floor = fit-all overview
+                return true;
+            }
+            if (e == Event::Character('0')) {
+                zoom = 1.0;
                 return true;
             }
             return false;
