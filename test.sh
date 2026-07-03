@@ -4,8 +4,10 @@ cmake --build build
 #builds the sqlite3 binary for testing
 rm -f test/fixtures/places-fake-badversion.sqlite
 rm -f test/fixtures/places-fake.sqlite
+rm -f test/fixtures/places-fake-newer.sqlite
 sqlite3 test/fixtures/places-fake-badversion.sqlite < test/fixtures/places-fake-badversion.sql
 sqlite3 test/fixtures/places-fake.sqlite < test/fixtures/places-fake.sql
+sqlite3 test/fixtures/places-fake-newer.sqlite < test/fixtures/places-fake-newer.sql
 
 FAILS=0
 DB=$(mktemp -t graphdata-test.XXXXXX.db)
@@ -168,10 +170,20 @@ sqlite3 "$DB" << 'SQL'
 DELETE FROM entries;
 DELETE FROM sqlite_sequence WHERE name = 'entries';
 SQL
-#TEST FOR cmd_import_fireefox (bad version of sqlite)
+#TEST FOR cmd_import_firefox (schema OLDER than the tested minimum -> hard abort)
 assert_exit 1 build/app --db "$DB" import-firefox test/fixtures/places-fake-badversion.sqlite
-assert_output_contains "Firefox places schema version mismatch seen 99, expected: 85" build/app --db "$DB" import-firefox test/fixtures/places-fake-badversion.sqlite
+assert_output_contains "Firefox places schema too old: seen 20, need >= 85" build/app --db "$DB" import-firefox test/fixtures/places-fake-badversion.sqlite
 assert_sql_returns "0" "$DB" "SELECT count(*) FROM entries"
+
+#TEST FOR cmd_import_firefox (schema NEWER than tested -> warn on stderr but import)
+assert_exit 0 build/app --db "$DB" import-firefox test/fixtures/places-fake-newer.sqlite
+assert_output_contains "newer than the tested" build/app --db "$DB" import-firefox test/fixtures/places-fake-newer.sqlite
+assert_sql_returns "4" "$DB" "SELECT count(*) FROM entries"
+
+sqlite3 "$DB" << 'SQL'
+DELETE FROM entries;
+DELETE FROM sqlite_sequence WHERE name = 'entries';
+SQL
 
 sqlite3 "$DB" << 'SQL' 
 DELETE FROM entries;
