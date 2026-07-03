@@ -51,6 +51,7 @@ int dispatch(std::string_view subcommand, std::span<char*> handler_args, SQLite3
         {"list", cmd_list},
         {"search", cmd_search},
         {"import-firefox", cmd_import_firefox},
+        {"autotag", cmd_autotag},
         {"tag", cmd_tag},
         {"edge", cmd_edge},
         {"neighbour", cmd_neighbours},

@@ -234,6 +234,68 @@ int cmd_import_firefox(std::span<char *> args, SQLite3DB &db){
     return EXIT_SUCCESS;
 }
 
+// Keyword edges: turn the FTS5 title tokens into tags, so entries that share a
+// word share a tag -> share an edge (via the existing `edges` view). Reuses the
+// fts5vocab table over entries_fts, so tokenisation matches search exactly.
+//   df in [2,25]  -> drop singletons (no edge) and generic noise (google/search)
+//   length >= 4   -> drop short noise words
+//   cap 8/keyword -> stop a common word from forming one giant clique
+static const char* kKeywordTagSQL = R"SQL(
+DROP TABLE IF EXISTS kw_vocab;
+CREATE VIRTUAL TABLE kw_vocab USING fts5vocab('entries_fts','instance');
+
+INSERT OR IGNORE INTO tags(name)
+SELECT term FROM (
+    SELECT term, COUNT(DISTINCT doc) df
+    FROM kw_vocab WHERE col='title' AND length(term) >= 4
+    GROUP BY term
+)
+WHERE df BETWEEN 2 AND 25
+  AND term NOT IN ('this','that','have','will','also','when','were','they',
+                   'there','your','from','what','does','with','http','https',
+                   'html','www','about','only','into','more','using','tutorial');
+
+WITH pairs AS (
+    SELECT DISTINCT kw_vocab.doc AS eid, t.id AS tid
+    FROM kw_vocab JOIN tags t ON t.name = kw_vocab.term
+    WHERE kw_vocab.col = 'title'
+),
+capped AS (
+    SELECT eid, tid, ROW_NUMBER() OVER (PARTITION BY tid ORDER BY eid DESC) AS rn
+    FROM pairs
+)
+INSERT OR IGNORE INTO entry_tags(entry_id, tag_id)
+SELECT eid, tid FROM capped WHERE rn <= 8;
+
+DROP TABLE kw_vocab;
+)SQL";
+
+int cmd_autotag(std::span<char *> args, SQLite3DB& db) {
+    if (!args.empty()) return EXIT_FAILURE;
+
+    char* errmsg = nullptr;
+    int rc = sqlite3_exec(db.raw(), kKeywordTagSQL, nullptr, nullptr, &errmsg);
+    if (rc != SQLITE_OK) {
+        std::string msg = errmsg ? errmsg : "keyword tagging failed";
+        sqlite3_free(errmsg);
+        throw std::runtime_error("autotag: " + msg);
+    }
+
+    // report what we built (additive: INSERT OR IGNORE, so re-running is a no-op)
+    sqlite3_stmt* raw = nullptr;
+    rc = sqlite3_prepare_v2(db.raw(),
+        "SELECT (SELECT COUNT(*) FROM tags), (SELECT COUNT(*) FROM entry_tags), "
+        "(SELECT COUNT(*) FROM edges)", -1, &raw, NULL);
+    check_sqlite(rc, db.raw(), "prepare");
+    StmtPtr stmt(raw);
+    if (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+        std::cout << sqlite3_column_int(stmt.get(), 0) << " tags, "
+                  << sqlite3_column_int(stmt.get(), 1) << " entry-tags, "
+                  << sqlite3_column_int(stmt.get(), 2) << " edges\n";
+    }
+    return EXIT_SUCCESS;
+}
+
 int cmd_tag(std::span<char *> args, SQLite3DB& db) { 
     if (args.size() != 2) {
         return EXIT_FAILURE;
