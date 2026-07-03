@@ -26,6 +26,11 @@ inline constexpr const char* kSchemaSQL = R"(
         tag_id   INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
         PRIMARY KEY (entry_id, tag_id)
     );
+
+    -- the edges view self-joins entry_tags on tag_id; the primary key only
+    -- indexes (entry_id, tag_id), so without this the join is a full scan
+    -- (~1s at 2k entries, ~10ms with it)
+    CREATE INDEX IF NOT EXISTS idx_entry_tags_tag ON entry_tags(tag_id, entry_id);
     
     CREATE VIEW IF NOT EXISTS tag_counts AS 
         SELECT entry_id, COUNT(*) AS n FROM entry_tags GROUP BY entry_id;
