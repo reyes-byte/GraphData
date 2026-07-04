@@ -1011,5 +1011,50 @@ int cmd_tui(std::span<char *> args, SQLite3DB& db){
     
     return EXIT_SUCCESS;
 }
-int cmd_stats(std::span<char *> args, SQLite3DB& db) { return 0; }
+int cmd_stats(std::span<char *> args, SQLite3DB& db) {
+    if (!args.empty()) return EXIT_FAILURE;
+
+    int rc;
+    sqlite3_stmt *raw = nullptr;
+    const char *sql =
+        "SELECT (SELECT COUNT(*) FROM entries), "
+        "       (SELECT COUNT(*) FROM entries WHERE is_auto = 1), "
+        "       (SELECT COUNT(*) FROM tags), "
+        "       (SELECT COUNT(*) FROM entry_tags), "
+        "       (SELECT COUNT(*) FROM edges)";
+    rc = sqlite3_prepare_v2(db.raw(), sql, -1, &raw, NULL);
+    check_sqlite(rc, db.raw(), "prepare");
+    StmtPtr stmt(raw);
+
+    rc = sqlite3_step(stmt.get());
+    if (rc != SQLITE_ROW) {
+        throw std::runtime_error(std::string("step: ") + sqlite3_errmsg(db.raw()) + "\n");
+    }
+    std::cout << "entries:    " << sqlite3_column_int(stmt.get(), 0)
+              << " (" << sqlite3_column_int(stmt.get(), 1) << " auto-imported)\n"
+              << "tags:       " << sqlite3_column_int(stmt.get(), 2) << "\n"
+              << "entry-tags: " << sqlite3_column_int(stmt.get(), 3) << "\n"
+              << "edges:      " << sqlite3_column_int(stmt.get(), 4) << "\n";
+
+    sqlite3_stmt *dom_raw = nullptr;
+    const char *dom_sql =
+        "SELECT domain, COUNT(*) AS c FROM entries "
+        "WHERE domain IS NOT NULL AND domain != '' "
+        "GROUP BY domain ORDER BY c DESC LIMIT 5";
+    rc = sqlite3_prepare_v2(db.raw(), dom_sql, -1, &dom_raw, NULL);
+    check_sqlite(rc, db.raw(), "prepare");
+    StmtPtr dom_stmt(dom_raw);
+
+    bool first = true;
+    while ((rc = sqlite3_step(dom_stmt.get())) == SQLITE_ROW) {
+        if (first) { std::cout << "top domains:\n"; first = false; }
+        const char* domain = (const char*)sqlite3_column_text(dom_stmt.get(), 0);
+        std::cout << "  " << (domain ? domain : "") << " ("
+                  << sqlite3_column_int(dom_stmt.get(), 1) << ")\n";
+    }
+    if (rc != SQLITE_DONE) {
+        throw std::runtime_error(std::string("step: ") + sqlite3_errmsg(db.raw()) + "\n");
+    }
+    return EXIT_SUCCESS;
+}
 

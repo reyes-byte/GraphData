@@ -1,46 +1,93 @@
 #include <unordered_map>
-#include <unordered_set>
 #include <string>
 #include <functional>
 #include <iostream>
-#include <string.h>
 #include <cstdlib>
+#include <filesystem>
 #include "../core/database.h"
 #include "args.h"
 #include "commands.h"
 
+static const char* kUsageHint =
+    "usage: graphdata [--db PATH] <command> [args...]\n"
+    "run 'graphdata help' for the full command list\n";
+
+void print_usage(std::ostream& out) {
+    out <<
+        "GraphData -- a personal knowledge graph in your terminal\n"
+        "\n"
+        "usage: graphdata [--db PATH] <command> [args...]\n"
+        "\n"
+        "  --db PATH    database file (default: $XDG_DATA_HOME/graphdata/graphdata.db)\n"
+        "  --help, -h   show this help\n"
+        "  --version    print version\n"
+        "\n"
+        "commands:\n"
+        "  add <title> <url>        add an entry by hand\n"
+        "  list                     print every entry (id | title | url)\n"
+        "  search <query>           full-text search over titles/notes (FTS5 syntax)\n"
+        "  tag <id> <name>          tag an entry (creates the tag if new)\n"
+        "  import-firefox [places]  import browsing history; no arg = newest profile\n"
+        "  autotag                  derive keyword + domain tags -> graph edges\n"
+        "  edge                     print all edges (shared-tag Jaccard weights)\n"
+        "  neighbour <id>           print an entry's neighbours, heaviest first\n"
+        "  stats                    entry/tag/edge counts and top domains\n"
+        "  graph [out.html]         export an interactive graph (default graph.html)\n"
+        "  tui                      dashboard: entries, backlinks, force graph\n";
+}
 
 //responsible for throwing
 ParsedArgs parse_args(int argc, char **argv) {
     ParsedArgs results; //struct we are using
-    std::span<char*> args(argv, argc); //points at [0] 
+    std::span<char*> args(argv, argc); //points at [0]
     args = args.subspan(1); //strip executable
-    static const std::unordered_set<std::string> kValueFlags = { "--db", "--since"}; //to find Flags like --db
 
-    /*looop*/
-    int i = 0; //index
-    while(i < args.size()) { 
-        if (strncmp("--", args[i], 2) == 0) { //comparing 2 bytes of span eg. --tags --db
-            if(kValueFlags.contains(args[i])) { //if it contains --db 
-                if (i + 1 >= args.size()) throw std::runtime_error("missing value for --db"); // if user only gave --db then throw the results
-                results.db_path = args[i + 1]; //parse the database path into db_path
-                i += 2; // go to the token mentioned in d_map 
-            } else {
-                ++i; // go to the next token 
-            }
-            continue; //loop till it ends
+    size_t i = 0;
+    while (i < args.size()) {
+        std::string_view tok = args[i];
+        // help/version need no db and no dispatch; resolve them here
+        if (tok == "--help" || tok == "-h" || tok == "help") {
+            results.subcommand = "help";
+            return results;
         }
-        results.subcommand = args.subspan(i)[0]; // add list are called subcommands after i+=2 
+        if (tok == "--version") {
+            results.subcommand = "version";
+            return results;
+        }
+        if (tok == "--db") {
+            if (i + 1 >= args.size())
+                throw std::runtime_error(std::string("missing value for --db\n") + kUsageHint);
+            results.db_path = args[i + 1];
+            i += 2;
+            continue;
+        }
+        if (tok.starts_with("--")) { //silently skipping a typo'd flag would just confuse
+            throw std::runtime_error("unknown flag: " + std::string(tok) + "\n" + kUsageHint);
+        }
+        results.subcommand = tok;
         results.handler_args = args.subspan(i + 1); //these are like title urls notes etc etc.
         break;
     }
-    if (results.subcommand.empty()) { //add list 
-        throw std::runtime_error("no subcommand provided\nusage: app [--db PATH] <subcommand> [args...]\n");
-    }   
-    if (results.db_path.empty()) {// these are like the URLs
-        throw std::runtime_error("--db PATH is required");
+    if (results.subcommand.empty()) { //add list
+        throw std::runtime_error(std::string("no subcommand provided\n") + kUsageHint);
     }
-    return results; //return full datastruct
+    return results; //db_path may be empty: main fills in the default AFTER
+                    //help/version, so `graphdata help` never creates a db
+}
+
+std::string default_db_path() {
+    namespace fs = std::filesystem;
+    fs::path base;
+    if (const char* xdg = std::getenv("XDG_DATA_HOME"); xdg && *xdg) {
+        base = xdg;
+    } else if (const char* home = std::getenv("HOME")) {
+        base = fs::path(home) / ".local/share";
+    } else {
+        throw std::runtime_error("cannot resolve a default database path (no HOME set); pass --db PATH");
+    }
+    fs::path dir = base / "graphdata";
+    fs::create_directories(dir);
+    return (dir / "graphdata.db").string();
 }
 
 //mainly used to call the function
@@ -55,18 +102,17 @@ int dispatch(std::string_view subcommand, std::span<char*> handler_args, SQLite3
         {"tag", cmd_tag},
         {"edge", cmd_edge},
         {"neighbour", cmd_neighbours},
+        {"stats", cmd_stats},
         {"graph", cmd_graph},
         {"tui", cmd_tui}
     };
-       
+
     auto it = d_map.find(std::string(subcommand)); //find subcommand on the map
-    if (it == d_map.end()) {  
-        std::cerr << "unknown subcommand: " << subcommand << "\n";
+    if (it == d_map.end()) {
+        std::cerr << "unknown subcommand: " << subcommand << "\n" << kUsageHint;
         return EXIT_FAILURE;
     }
-    
+
 //call the function which takes handler_args and the database in concern
     return it->second(handler_args, db);
-    
-    
 }

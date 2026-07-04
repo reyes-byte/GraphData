@@ -5,14 +5,16 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)  # emit compile_commands.json so clangd/Neovim sees per-file flags
 
-project(GraphData VERSION 0.0.1 LANGUAGES CXX)
-#create an executable target named app
-add_executable(app
+project(GraphData VERSION 0.1.0 LANGUAGES CXX)
+
+add_executable(graphdata
     src/main.cpp
     src/cli/args.cpp
     src/cli/commands.cpp
     src/core/schema.cpp
 )
+# single source of truth for the version string printed by --version
+target_compile_definitions(graphdata PRIVATE GRAPHDATA_VERSION="${PROJECT_VERSION}")
 
 # Bake minified D3 into the binary so generated graph.html is offline/self-contained.
 # xxd -i turns the .js into a C array (d3_min_js[] + d3_min_js_len); -n names the symbol.
@@ -26,14 +28,14 @@ add_custom_command(
     COMMENT "Embedding D3 -> d3_embed.h"
     VERBATIM
 )
-# Listing the generated header in app's sources forces the rule to run
+# Listing the generated header in the target's sources forces the rule to run
 # (add_custom_command OUTPUT is lazy); build dir on the include path so the #include resolves.
-target_sources(app PRIVATE ${D3_EMBED_HEADER})
-target_include_directories(app PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+target_sources(graphdata PRIVATE ${D3_EMBED_HEADER})
+target_include_directories(graphdata PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 
 #locates in disk
 find_package(SQLite3 REQUIRED)
-target_link_libraries(app PRIVATE SQLite3::SQLite3)
+target_link_libraries(graphdata PRIVATE SQLite3::SQLite3)
 
 include(FetchContent)
 FetchContent_Declare(ftxui
@@ -42,7 +44,7 @@ FetchContent_Declare(ftxui
 )
 FetchContent_MakeAvailable(ftxui)
 
-target_link_libraries(app PRIVATE
+target_link_libraries(graphdata PRIVATE
     # Chose a submodule
     ftxui::component
     ftxui::dom
@@ -58,7 +60,7 @@ if (NOT nlohmann_json_FOUND)
 endif()
 
 
-target_link_libraries(app PRIVATE nlohmann_json::nlohmann_json)
+target_link_libraries(graphdata PRIVATE nlohmann_json::nlohmann_json)
 
 FetchContent_Declare(
   toml11
@@ -66,7 +68,7 @@ FetchContent_Declare(
   GIT_TAG        v4.4.0
 )
 FetchContent_MakeAvailable(toml11)
-target_link_libraries(app PRIVATE toml11::toml11)
+target_link_libraries(graphdata PRIVATE toml11::toml11)
 
 
 FetchContent_Declare(
@@ -76,5 +78,5 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(md4c)
 
-target_link_libraries(app PRIVATE md4c)
+target_link_libraries(graphdata PRIVATE md4c)
 
