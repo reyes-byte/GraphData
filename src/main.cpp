@@ -3,10 +3,7 @@
 #include "core/database.h"
 #include "cli/args.h"
 #include "core/schema.h"
-
-#ifndef GRAPHDATA_VERSION
-#define GRAPHDATA_VERSION "dev"
-#endif
+#include "version.h"
 
 int main(int argc, char **argv) {
     try {

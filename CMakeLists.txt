@@ -13,8 +13,10 @@ add_executable(graphdata
     src/cli/commands.cpp
     src/core/schema.cpp
 )
-# single source of truth for the version string printed by --version
-target_compile_definitions(graphdata PRIVATE GRAPHDATA_VERSION="${PROJECT_VERSION}")
+# single source of truth for the version string printed by --version.
+# A configure_file header instead of -DGRAPHDATA_VERSION="...": the escaped
+# quotes in compile_commands.json confuse clangd's flag parsing.
+configure_file(src/version.h.in version.h @ONLY)
 
 # Bake minified D3 into the binary so generated graph.html is offline/self-contained.
 # xxd -i turns the .js into a C array (d3_min_js[] + d3_min_js_len); -n names the symbol.
