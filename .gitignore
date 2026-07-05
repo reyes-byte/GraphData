@@ -1,9 +1,10 @@
 build/
 *.sqlite
 *.db
+*.html
 notes/
 test/stuff
 datastructures/
 compile_commands.json
-graph.html
 scratch.cpp
+.cache/

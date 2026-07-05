@@ -62,21 +62,3 @@ endif()
 
 target_link_libraries(graphdata PRIVATE nlohmann_json::nlohmann_json)
 
-FetchContent_Declare(
-  toml11
-  GIT_REPOSITORY https://github.com/ToruNiina/toml11.git
-  GIT_TAG        v4.4.0
-)
-FetchContent_MakeAvailable(toml11)
-target_link_libraries(graphdata PRIVATE toml11::toml11)
-
-
-FetchContent_Declare(
-  md4c
-  GIT_REPOSITORY https://github.com/mity/md4c
-  GIT_TAG        release-0.5.2
-)
-FetchContent_MakeAvailable(md4c)
-
-target_link_libraries(graphdata PRIVATE md4c)
-
