@@ -227,11 +227,11 @@ assert_output_contains "1 | 5 | 2 | 3 | 1 | 0.25" "$BIN" --db "$DB" edge
 assert_output_contains "2 | 3 | 3 | 1 | 1 | 0.333333" "$BIN" --db "$DB" edge
 assert_output_contains "4 | 5 | 1 | 3 | 1 | 0.333333" "$BIN" --db "$DB" edge
 
-#test for neighbours
+#test for neighbours (id | title | weight)
 assert_exit "1" "$BIN" --db "$DB" neighbour
 assert_exit "1" "$BIN" --db "$DB" neighbour 7banana
-assert_output_contains "3 | 0.33333" "$BIN" --db "$DB" neighbour 2 
-assert_output_contains "1 | 0.25" "$BIN" --db "$DB" neighbour 2 
+assert_output_contains "3 | algos | 0.33333" "$BIN" --db "$DB" neighbour 2
+assert_output_contains "1 | cpp + rust article | 0.25" "$BIN" --db "$DB" neighbour 2
 
 #test for graph
 assert_exit "1" "$BIN" --db "$DB" graph too many args
@@ -306,6 +306,56 @@ assert_sql_returns "2" "$DB" "SELECT n FROM tag_counts WHERE entry_id = 3"
 assert_exit 1 "$BIN" --db "$DB" stats extra-arg
 assert_output_contains "entries:    3" "$BIN" --db "$DB" stats
 assert_output_contains "edges:      1" "$BIN" --db "$DB" stats
+
+#test for lifecycle commands: note / show / untag / remove / open
+sqlite3 "$DB" << 'SQL'
+DELETE FROM entries;
+DELETE FROM tags;
+DELETE FROM entry_tags;
+DELETE FROM sqlite_sequence WHERE name = 'entries';
+DELETE FROM sqlite_sequence WHERE name = 'tags';
+SQL
+
+"$BIN" --db "$DB" add "lifecycle test" "https://www.life.example/a" > /dev/null
+"$BIN" --db "$DB" add "second entry" "https://life.example/b" > /dev/null
+"$BIN" --db "$DB" tag 1 "keeper" > /dev/null
+"$BIN" --db "$DB" tag 1 "gone" > /dev/null
+
+#note: multi-word without quotes, lands in FTS via the update trigger
+assert_exit 1 "$BIN" --db "$DB" note 1
+assert_exit 1 "$BIN" --db "$DB" note banana some text
+assert_exit 0 "$BIN" --db "$DB" note 1 remember to reread this
+assert_sql_returns "remember to reread this" "$DB" "SELECT notes FROM entries WHERE id = 1"
+assert_output_contains "1 | lifecycle test" "$BIN" --db "$DB" search reread
+
+#show: detail view with domain, notes, tags
+assert_exit 1 "$BIN" --db "$DB" show 99
+assert_output_contains "title:   lifecycle test" "$BIN" --db "$DB" show 1
+assert_output_contains "domain:  life.example" "$BIN" --db "$DB" show 1
+assert_output_contains "notes:   remember to reread this" "$BIN" --db "$DB" show 1
+assert_output_contains "keeper" "$BIN" --db "$DB" show 1
+
+#untag: removes the link, keeps the tag row for other entries
+assert_exit 0 "$BIN" --db "$DB" untag 1 gone
+assert_exit 1 "$BIN" --db "$DB" untag 1 gone
+assert_sql_returns "1" "$DB" "SELECT COUNT(*) FROM entry_tags WHERE entry_id = 1"
+assert_sql_returns "gone" "$DB" "SELECT name FROM tags WHERE name = 'gone'"
+
+#remove: FK cascade cleans entry_tags, delete trigger cleans FTS
+assert_exit 0 "$BIN" --db "$DB" remove 2
+assert_exit 1 "$BIN" --db "$DB" remove 2
+assert_sql_returns "1" "$DB" "SELECT COUNT(*) FROM entries"
+assert_sql_returns "" "$DB" "SELECT rowid FROM entries_fts WHERE rowid = 2"
+assert_exit 0 "$BIN" --db "$DB" remove 1
+assert_sql_returns "0" "$DB" "SELECT COUNT(*) FROM entry_tags"
+
+#open: only the failure paths (a real open would launch a browser mid-test)
+assert_exit 1 "$BIN" --db "$DB" open 99
+assert_exit 1 "$BIN" --db "$DB" open banana
+
+#ipv6 hosts keep their address as the domain instead of parsing to garbage
+"$BIN" --db "$DB" add "v6 host" "http://[::1]:8080/x" > /dev/null
+assert_sql_returns "::1" "$DB" "SELECT domain FROM entries WHERE title = 'v6 host'"
 
 
 if [ "$FAILS" -gt 0 ]; then

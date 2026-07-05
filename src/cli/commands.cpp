@@ -48,12 +48,25 @@ static std::string url_domain(std::string_view url) {
     std::string_view host = url.substr(scheme + 3);
     if (auto slash = host.find('/'); slash != std::string_view::npos) host = host.substr(0, slash);
     if (auto at = host.rfind('@'); at != std::string_view::npos) host = host.substr(at + 1);
-    if (auto colon = host.find(':'); colon != std::string_view::npos) host = host.substr(0, colon);
+    if (host.starts_with('[')) { // IPv6 literal "[::1]:8080" -- ':' is part of the address
+        auto rb = host.find(']');
+        if (rb == std::string_view::npos) return {};
+        host = host.substr(1, rb - 1);
+    } else if (auto colon = host.find(':'); colon != std::string_view::npos) {
+        host = host.substr(0, colon);
+    }
     std::string out(host);
     std::transform(out.begin(), out.end(), out.begin(),
                    [](unsigned char c){ return std::tolower(c); });
     if (out.starts_with("www.")) out.erase(0, 4); //after lowercasing, so WWW. is caught too
     return out;
+}
+
+// strict "whole token is a decimal int" -- strtol alone accepts "7banana"
+static bool parse_id(const char* s, long& out) {
+    char* end;
+    out = strtol(s, &end, 10);
+    return *s != '\0' && *end == '\0';
 }
 
 
@@ -566,18 +579,22 @@ int cmd_edge(std::span<char *> args, SQLite3DB& db) {
     return EXIT_SUCCESS;
 }
 
-int cmd_neighbours(std::span<char *> args, SQLite3DB& db){ 
+int cmd_neighbours(std::span<char *> args, SQLite3DB& db){
     if (args.size() != 1) {
         return EXIT_FAILURE;
     }
     //guard against args that are not ints
-    char *end; 
-    long x = strtol(args[0], &end, 10);
-    if (*end != '\0') {
+    long x;
+    if (!parse_id(args[0], x)) {
         return EXIT_FAILURE;
     }
     int rc;
-    const char *sql = "SELECT CASE WHEN a_id = ? THEN b_id ELSE a_id END AS neighbour, weight FROM edges WHERE a_id = ? OR b_id = ? ORDER BY weight DESC"; 
+    // subquery materialises the CASE'd id so it can JOIN back to entries for the title
+    const char *sql =
+        "SELECT n.neighbour, e.title, n.weight "
+        "FROM (SELECT CASE WHEN a_id = ? THEN b_id ELSE a_id END AS neighbour, weight "
+        "      FROM edges WHERE a_id = ? OR b_id = ?) AS n "
+        "JOIN entries e ON e.id = n.neighbour ORDER BY n.weight DESC";
     sqlite3_stmt *raw = nullptr;
 
     //------PREPARE--------
@@ -596,12 +613,188 @@ int cmd_neighbours(std::span<char *> args, SQLite3DB& db){
     //-------STEP-----------
     while ((rc = sqlite3_step(stmt.get())) == SQLITE_ROW) {
         int neighbour = sqlite3_column_int(stmt.get(), 0);
-        double weight = sqlite3_column_double(stmt.get(), 1);
-        std::cout << neighbour << " | " << weight << '\n';
+        const char* title = (const char*)sqlite3_column_text(stmt.get(), 1);
+        double weight = sqlite3_column_double(stmt.get(), 2);
+        std::cout << neighbour << " | " << (title ? title : "") << " | " << weight << '\n';
     }
     if (rc != SQLITE_DONE) {
         throw std::runtime_error(std::string("step: ") + sqlite3_errmsg(db.raw()) + "\n");
     }
+    return EXIT_SUCCESS;
+}
+
+int cmd_remove(std::span<char *> args, SQLite3DB& db) {
+    if (args.size() != 1) return EXIT_FAILURE;
+    long id;
+    if (!parse_id(args[0], id)) return EXIT_FAILURE;
+
+    int rc;
+    sqlite3_stmt *raw = nullptr;
+    // entry_tags rows go via ON DELETE CASCADE; the FTS row via the delete trigger
+    rc = sqlite3_prepare_v2(db.raw(), "DELETE FROM entries WHERE id = ?", -1, &raw, NULL);
+    check_sqlite(rc, db.raw(), "prepare");
+    StmtPtr stmt(raw);
+    rc = sqlite3_bind_int(stmt.get(), 1, id);
+    check_sqlite(rc, db.raw(), "bind");
+    rc = sqlite3_step(stmt.get());
+    if (rc != SQLITE_DONE) {
+        throw std::runtime_error(std::string("step: ") + sqlite3_errmsg(db.raw()) + "\n");
+    }
+    if (sqlite3_changes(db.raw()) == 0) {
+        std::cerr << "no such entry: " << id << "\n";
+        return EXIT_FAILURE;
+    }
+    return EXIT_SUCCESS;
+}
+
+int cmd_untag(std::span<char *> args, SQLite3DB& db) {
+    if (args.size() != 2) return EXIT_FAILURE;
+    long id;
+    if (!parse_id(args[0], id)) return EXIT_FAILURE;
+
+    int rc;
+    sqlite3_stmt *raw = nullptr;
+    rc = sqlite3_prepare_v2(db.raw(),
+        "DELETE FROM entry_tags WHERE entry_id = ? "
+        "AND tag_id = (SELECT id FROM tags WHERE name = ?)", -1, &raw, NULL);
+    check_sqlite(rc, db.raw(), "prepare");
+    StmtPtr stmt(raw);
+    rc = sqlite3_bind_int(stmt.get(), 1, id);
+    check_sqlite(rc, db.raw(), "bind");
+    rc = sqlite3_bind_text(stmt.get(), 2, args[1], -1, SQLITE_STATIC);
+    check_sqlite(rc, db.raw(), "bind");
+    rc = sqlite3_step(stmt.get());
+    if (rc != SQLITE_DONE) {
+        throw std::runtime_error(std::string("step: ") + sqlite3_errmsg(db.raw()) + "\n");
+    }
+    if (sqlite3_changes(db.raw()) == 0) {
+        std::cerr << "entry " << id << " does not have tag '" << args[1] << "'\n";
+        return EXIT_FAILURE;
+    }
+    return EXIT_SUCCESS; //the tag row itself stays: other entries may use it
+}
+
+int cmd_note(std::span<char *> args, SQLite3DB& db) {
+    if (args.size() < 2) return EXIT_FAILURE;
+    long id;
+    if (!parse_id(args[0], id)) return EXIT_FAILURE;
+
+    // join the remaining words so quoting is optional: note 7 my thoughts here
+    std::string text;
+    for (size_t i = 1; i < args.size(); ++i) {
+        if (i > 1) text += ' ';
+        text += args[i];
+    }
+
+    int rc;
+    sqlite3_stmt *raw = nullptr;
+    // the update trigger re-syncs entries_fts, so notes are instantly searchable
+    rc = sqlite3_prepare_v2(db.raw(),
+        "UPDATE entries SET notes = ? WHERE id = ?", -1, &raw, NULL);
+    check_sqlite(rc, db.raw(), "prepare");
+    StmtPtr stmt(raw);
+    rc = sqlite3_bind_text(stmt.get(), 1, text.c_str(), -1, SQLITE_STATIC);
+    check_sqlite(rc, db.raw(), "bind");
+    rc = sqlite3_bind_int(stmt.get(), 2, id);
+    check_sqlite(rc, db.raw(), "bind");
+    rc = sqlite3_step(stmt.get());
+    if (rc != SQLITE_DONE) {
+        throw std::runtime_error(std::string("step: ") + sqlite3_errmsg(db.raw()) + "\n");
+    }
+    if (sqlite3_changes(db.raw()) == 0) {
+        std::cerr << "no such entry: " << id << "\n";
+        return EXIT_FAILURE;
+    }
+    return EXIT_SUCCESS;
+}
+
+int cmd_show(std::span<char *> args, SQLite3DB& db) {
+    if (args.size() != 1) return EXIT_FAILURE;
+    long id;
+    if (!parse_id(args[0], id)) return EXIT_FAILURE;
+
+    int rc;
+    sqlite3_stmt *raw = nullptr;
+    rc = sqlite3_prepare_v2(db.raw(),
+        "SELECT title, url, domain, notes, created_at, is_auto FROM entries WHERE id = ?",
+        -1, &raw, NULL);
+    check_sqlite(rc, db.raw(), "prepare");
+    StmtPtr stmt(raw);
+    rc = sqlite3_bind_int(stmt.get(), 1, id);
+    check_sqlite(rc, db.raw(), "bind");
+    rc = sqlite3_step(stmt.get());
+    if (rc == SQLITE_DONE) {
+        std::cerr << "no such entry: " << id << "\n";
+        return EXIT_FAILURE;
+    }
+    if (rc != SQLITE_ROW) {
+        throw std::runtime_error(std::string("step: ") + sqlite3_errmsg(db.raw()) + "\n");
+    }
+    auto col = [&](int i) {
+        const char* s = (const char*)sqlite3_column_text(stmt.get(), i);
+        return s ? s : "";
+    };
+    std::cout << "id:      " << id << "\n"
+              << "title:   " << col(0) << "\n"
+              << "url:     " << col(1) << "\n"
+              << "domain:  " << col(2) << "\n"
+              << "added:   " << col(4) << "\n"
+              << "source:  " << (sqlite3_column_int(stmt.get(), 5) ? "auto-imported" : "manual") << "\n";
+    if (sqlite3_column_type(stmt.get(), 3) != SQLITE_NULL)
+        std::cout << "notes:   " << col(3) << "\n";
+
+    sqlite3_stmt *tag_raw = nullptr;
+    rc = sqlite3_prepare_v2(db.raw(),
+        "SELECT GROUP_CONCAT(t.name, ', ') FROM tags t "
+        "JOIN entry_tags et ON et.tag_id = t.id WHERE et.entry_id = ?", -1, &tag_raw, NULL);
+    check_sqlite(rc, db.raw(), "prepare");
+    StmtPtr tag_stmt(tag_raw);
+    rc = sqlite3_bind_int(tag_stmt.get(), 1, id);
+    check_sqlite(rc, db.raw(), "bind");
+    if (sqlite3_step(tag_stmt.get()) == SQLITE_ROW &&
+        sqlite3_column_type(tag_stmt.get(), 0) != SQLITE_NULL) {
+        std::cout << "tags:    " << sqlite3_column_text(tag_stmt.get(), 0) << "\n";
+    }
+    return EXIT_SUCCESS;
+}
+
+int cmd_open(std::span<char *> args, SQLite3DB& db) {
+    if (args.size() != 1) return EXIT_FAILURE;
+    long id;
+    if (!parse_id(args[0], id)) return EXIT_FAILURE;
+
+    int rc;
+    sqlite3_stmt *raw = nullptr;
+    rc = sqlite3_prepare_v2(db.raw(), "SELECT url FROM entries WHERE id = ?", -1, &raw, NULL);
+    check_sqlite(rc, db.raw(), "prepare");
+    StmtPtr stmt(raw);
+    rc = sqlite3_bind_int(stmt.get(), 1, id);
+    check_sqlite(rc, db.raw(), "bind");
+    rc = sqlite3_step(stmt.get());
+    if (rc == SQLITE_DONE) {
+        std::cerr << "no such entry: " << id << "\n";
+        return EXIT_FAILURE;
+    }
+    if (rc != SQLITE_ROW) {
+        throw std::runtime_error(std::string("step: ") + sqlite3_errmsg(db.raw()) + "\n");
+    }
+    const char* url = (const char*)sqlite3_column_text(stmt.get(), 0);
+    if (!url || !*url) {
+        std::cerr << "entry " << id << " has no url\n";
+        return EXIT_FAILURE;
+    }
+
+    // fork+exec, NOT system(): a url is db data and must never reach a shell
+    pid_t pid = fork();
+    if (pid == 0) {
+        execlp("xdg-open", "xdg-open", url, (char*)nullptr);
+        _exit(127); // only reached if exec failed
+    }
+    if (pid < 0) {
+        std::cerr << "fork failed\n";
+        return EXIT_FAILURE;
+    }
+    std::cout << "opening " << url << "\n";
     return EXIT_SUCCESS;
 }
 

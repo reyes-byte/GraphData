@@ -25,8 +25,13 @@ void print_usage(std::ostream& out) {
         "commands:\n"
         "  add <title> <url>        add an entry by hand\n"
         "  list                     print every entry (id | title | url)\n"
+        "  show <id>                full detail for one entry (tags, notes, dates)\n"
+        "  open <id>                open the entry's url in your browser\n"
+        "  remove <id>              delete an entry (tags and search index follow)\n"
+        "  note <id> <text...>      attach a note; notes are full-text searchable\n"
         "  search <query>           full-text search over titles/notes (FTS5 syntax)\n"
         "  tag <id> <name>          tag an entry (creates the tag if new)\n"
+        "  untag <id> <name>        remove a tag from an entry\n"
         "  import-firefox [places]  import browsing history; no arg = newest profile\n"
         "  autotag                  derive keyword + domain tags -> graph edges\n"
         "  edge                     print all edges (shared-tag Jaccard weights)\n"
@@ -100,6 +105,11 @@ int dispatch(std::string_view subcommand, std::span<char*> handler_args, SQLite3
         {"import-firefox", cmd_import_firefox},
         {"autotag", cmd_autotag},
         {"tag", cmd_tag},
+        {"untag", cmd_untag},
+        {"remove", cmd_remove},
+        {"note", cmd_note},
+        {"show", cmd_show},
+        {"open", cmd_open},
         {"edge", cmd_edge},
         {"neighbour", cmd_neighbours},
         {"stats", cmd_stats},
