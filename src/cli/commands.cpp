@@ -1035,35 +1035,36 @@ int cmd_tui(std::span<char *> args, SQLite3DB& db){
         std::sort(nb.begin(), nb.end(),
                   [](const auto& p, const auto& q){ return p.second > q.second; });
     
-    //2. relax the layout (STATIC fiirst -- no threads yet)
-    double k = std::sqrt((W*L) / entries.size());
-    double t = W/ 10.0;     //initial temperatue
-    for (int iter = 0; iter < 50; ++iter){
-        step(entries, edges, k, t, W, L);
-        t *= 0.95;
-    }
+    //2. relaxation parameters -- the schedule itself now runs one step per
+    //FRAME inside the graph pane, so the TUI opens instantly and the graph
+    //visibly untangles instead of blocking the first frame for ~1s
+    double k = std::sqrt((W*L) / std::max<size_t>(1, entries.size()));
+    double t = W / 10.0;     //initial temperature
+    int iters_left = 50;
 
     /* -------------------- BACKLINKS -------------------------- */
 
     //screen
     auto screen = ScreenInteractive::Fullscreen();
 
-    int selected = 0; //indices
+    int selected = 0;      // entries[] index driving backlinks + graph highlight
+    int menu_selected = 0; // row in the FILTERED entries menu
     int neighbour_selected = 0;
     std::unordered_set<int> neighbour_set; // entries[] indices of the selected node's neighbours
     double zoom = 1.0; // graph viewport: 1.0 = fit-all overview, +/- magnifies about the selected node
 
-    std::vector<std::string> labels;
+    std::vector<int> view;              // filtered menu row -> entries[] index
+    std::vector<std::string> labels;    // titles for the filtered menu
     std::vector<std::string> neighbour_labels;
-    for (auto& e: entries) labels.push_back(e.title);
+    std::string query;                  // live filter text
 
-    //optiions
-    auto opt = MenuOption();
-    //callback so when i up down the backlinks pane refreshes for the new entry.
-    opt.on_change = [&] {
+    // derive selected + backlinks from the filtered menu state
+    auto refresh_selection = [&] {
         neighbour_labels.clear();
         neighbour_set.clear();
-        if (entries.empty()) return;
+        if (view.empty()) { selected = -1; return; }
+        menu_selected = std::clamp(menu_selected, 0, (int)view.size() - 1);
+        selected = view[menu_selected];
         // the adjacency list was loaded once for the graph pane; reuse it
         // instead of re-running the edges-view self-join on every keystroke
         for (const auto& [idx, w] : adj[selected]) {
@@ -1073,19 +1074,53 @@ int cmd_tui(std::span<char *> args, SQLite3DB& db){
         neighbour_selected = 0;
     };
 
-    //Components
-    auto menu = Menu(&labels, &selected, opt);
-    auto menu2 = Menu(&neighbour_labels, &neighbour_selected);
+    // case-insensitive substring filter over titles; the graph keeps drawing
+    // ALL nodes -- the filter is a navigation aid, not a subgraph
+    auto lower = [](std::string s) {
+        std::transform(s.begin(), s.end(), s.begin(),
+                       [](unsigned char c){ return std::tolower(c); });
+        return s;
+    };
+    auto rebuild_view = [&] {
+        view.clear();
+        labels.clear();
+        const std::string q = lower(query);
+        for (int i = 0; i < (int)entries.size(); ++i) {
+            if (q.empty() || lower(entries[i].title).find(q) != std::string::npos) {
+                view.push_back(i);
+                labels.push_back(entries[i].title);
+            }
+        }
+        refresh_selection();
+    };
 
+    //Components (declared up front: the option callbacks cross-reference them)
+    Component menu, menu2, filter_input;
+
+    auto opt = MenuOption();
+    opt.on_change = refresh_selection; //so when i up down the backlinks pane refreshes
+    menu  = Menu(&labels, &menu_selected, opt);
+    menu2 = Menu(&neighbour_labels, &neighbour_selected);
+
+    InputOption in_opt;
+    in_opt.placeholder = "type to filter";
+    in_opt.multiline = false;
+    in_opt.on_change = rebuild_view;
+    in_opt.on_enter  = [&] { menu->TakeFocus(); }; // Enter drops you onto the results
+    filter_input = Input(&query, in_opt);
+
+    auto pane1 = Container::Vertical({filter_input, menu});
 
     auto menu_global = Container::Horizontal(
         {
-            Renderer(menu, [&] {
-                bool focused = menu ->Focused();
+            Renderer(pane1, [&] {
+                bool focused = filter_input->Focused() || menu->Focused();
             return vbox({
-                       window(text("Entries = "), text(std::to_string(selected))),
+                       window(text(" entries "),
+                              text(std::to_string(view.size()) + "/" + std::to_string(entries.size()))),
+                       hbox({text(" / "), filter_input->Render()}),
                        separator(),
-                       entries.empty() ? text("(no entries)") : text(entries[selected].title),
+                       (selected >= 0) ? text(entries[selected].title) : text("(no match)"),
                        menu->Render() | frame | size(HEIGHT, LESS_THAN, 10),
                    }) | borderStyled(focused ? Color::Green : Color::GrayDark) | flex;
             }),
@@ -1108,6 +1143,15 @@ int cmd_tui(std::span<char *> args, SQLite3DB& db){
     };
 
     auto graph_pane = Renderer([&] {
+        // progressive relaxation: one step per frame, then request another
+        // frame until the schedule is spent -- rendering IS the layout loop
+        if (iters_left > 0) {
+            step(entries, edges, k, t, W, L);
+            t *= 0.95;
+            --iters_left;
+            screen.PostEvent(Event::Custom);
+        }
+
         // canvas(w,h,fn) hands the lambda a FRESH canvas sized to the allocated
         // box at render time -> no smear, and it grows/shrinks with the terminal.
         // The (40,20) is only a minimum; flex lets it fill the pane.
@@ -1187,6 +1231,16 @@ int cmd_tui(std::span<char *> args, SQLite3DB& db){
     });
 
       auto ui = CatchEvent(root, [&](Event e){
+            if (e == Event::Escape) {   // clear the filter from anywhere
+                query.clear();
+                rebuild_view();
+                return true;
+            }
+            if (filter_input->Focused()) return false; // typing belongs to the filter box
+            if (e == Event::Character('/')) {          // vim-style: jump to the filter
+                filter_input->TakeFocus();
+                return true;
+            }
             if (e == Event::Character('q')) {
                 screen.Exit();
                 return true;
@@ -1207,11 +1261,10 @@ int cmd_tui(std::span<char *> args, SQLite3DB& db){
             return false;
         });
 
-      opt.on_change();   
+      rebuild_view();
+      pane1->SetActiveChild(menu); // open on the list: q quits, / reaches the filter
       screen.Loop(ui);
 
-      std::cout << "Selected element = " << selected << std::endl;
-    
     return EXIT_SUCCESS;
 }
 int cmd_stats(std::span<char *> args, SQLite3DB& db) {
