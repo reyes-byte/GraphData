@@ -704,19 +704,29 @@ void step(std::vector<Entry>& nodes,
     for (size_t v = 0; v < n; ++v)
         grid[cell_y(nodes[v].y) * ncx + cell_x(nodes[v].x)].push_back((int)v);
 
+    // Tag clusters condense hundreds of nodes into one cell mid-relaxation,
+    // where exact within-cell repulsion turns quadratic again. Stride-sample
+    // big buckets instead: every `stride`-th member, force scaled by stride
+    // so each sample stands in for its skipped neighbours. Deterministic,
+    // and bounds the work per node no matter how clumped the graph gets.
+    constexpr size_t kMaxCellSample = 32;
     for (size_t v = 0; v < n; ++v) {
         const int cx = cell_x(nodes[v].x), cy = cell_y(nodes[v].y);
         for (int gy = std::max(0, cy - 1); gy <= std::min(ncy - 1, cy + 1); ++gy) {
             for (int gx = std::max(0, cx - 1); gx <= std::min(ncx - 1, cx + 1); ++gx) {
-                for (int u : grid[gy * ncx + gx]) {
+                const auto& bucket = grid[gy * ncx + gx];
+                const size_t stride = bucket.size() > kMaxCellSample
+                                          ? bucket.size() / kMaxCellSample : 1;
+                for (size_t bi = 0; bi < bucket.size(); bi += stride) {
+                    int u = bucket[bi];
                     if ((size_t)u == v) continue;
                     double dx_ = nodes[v].x - nodes[u].x;
                     double dy_ = nodes[v].y - nodes[u].y;
                     double d2 = dx_*dx_ + dy_*dy_;
                     if (d2 == 0 || d2 > cutoff2) continue;
                     double d = std::sqrt(d2);
-                    dx[v] += (dx_/d) * (k*k/d); //direction * magnitude
-                    dy[v] += (dy_/d) * (k*k/d);
+                    dx[v] += (dx_/d) * (k*k/d) * (double)stride; //direction * magnitude, x stride for the skipped members
+                    dy[v] += (dy_/d) * (k*k/d) * (double)stride;
                 }
             }
         }
