@@ -27,9 +27,10 @@ No server, no cloud, no Electron. One binary, one database file.
   in sync with the data.
 - **Search** titles and notes with SQLite FTS5 (`graphdata search 'rust*'`).
 - **Visualise**:
-  - `graphdata tui` — an FTXUI dashboard with the entry list, a backlinks
-    pane, and a braille-rendered force-directed graph wired to the
-    selection (highlighted node + neighbours, zoom with `+`/`-`/`0`).
+  - `graphdata tui` — an FTXUI dashboard with a filterable entry list
+    (`/` to search-as-you-type), a backlinks pane, and a braille-rendered
+    force-directed graph wired to the selection (highlighted node +
+    neighbours, zoom with `+`/`-`/`0`) that untangles live on screen.
   - `graphdata graph` — exports a self-contained dark-theme HTML file
     (D3 is embedded, works offline) with pan, zoom, drag, and hover
     spotlight on a `<canvas>` renderer that stays smooth past 2k nodes.
@@ -46,6 +47,9 @@ cmake --build build
 build/graphdata --version
 ```
 
+Install (optional): `cmake --install build --prefix ~/.local` puts
+`graphdata` on your PATH.
+
 Arch: `pacman -S cmake sqlite vim`. Debian/Ubuntu:
 `apt install cmake libsqlite3-dev sqlite3 xxd build-essential`.
 
@@ -60,8 +64,13 @@ usage: graphdata [--db PATH] <command> [args...]
 
   add <title> <url>        add an entry by hand
   list                     print every entry (id | title | url)
+  show <id>                full detail for one entry (tags, notes, dates)
+  open <id>                open the entry's url in your browser
+  remove <id>              delete an entry (tags and search index follow)
+  note <id> <text...>      attach a note; notes are full-text searchable
   search <query>           full-text search over titles/notes (FTS5 syntax)
   tag <id> <name>          tag an entry (creates the tag if new)
+  untag <id> <name>        remove a tag from an entry
   import-firefox [places]  import browsing history; no arg = newest profile
   autotag                  derive keyword + domain tags -> graph edges
   edge                     print all edges (shared-tag Jaccard weights)
@@ -70,6 +79,10 @@ usage: graphdata [--db PATH] <command> [args...]
   graph [out.html]         export an interactive graph (default graph.html)
   tui                      dashboard: entries, backlinks, force graph
 ```
+
+In the TUI: arrows/`j`/`k` move, Tab/arrows switch panes, `/` jumps to
+the filter box (Enter drops onto the results, Escape clears), `+`/`-`/`0`
+zoom the graph about the selected node, `q` quits.
 
 Everything prints pipe-friendly `a | b | c` lines, so the usual
 `graphdata list | grep …` compositions work.

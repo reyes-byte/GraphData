@@ -35,6 +35,9 @@ add_custom_command(
 target_sources(graphdata PRIVATE ${D3_EMBED_HEADER})
 target_include_directories(graphdata PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 
+include(GNUInstallDirs)
+install(TARGETS graphdata RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
 #locates in disk
 find_package(SQLite3 REQUIRED)
 target_link_libraries(graphdata PRIVATE SQLite3::SQLite3)
